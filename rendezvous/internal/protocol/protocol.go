@@ -1,0 +1,347 @@
+// Package protocol implements the PeerLink v0.1 wire protocol: framing and
+// message encode/decode for the RS<->device control channel.
+//
+// See docs/WIRE_PROTOCOL.md for the full spec. This package is the
+// authoritative Go implementation of that spec; the C mirror lives in
+// components/peerlink/{include,src}/peerlink_protocol.{h,c}.
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// Type is the 1-byte message type enum.
+type Type byte
+
+const (
+	TypeRegister          Type = 0x01
+	TypeConnectRequest    Type = 0x02
+	TypeNotify            Type = 0x03
+	TypeApprove           Type = 0x04
+	TypeDeny              Type = 0x05
+	TypeCandidateExchange Type = 0x06
+	TypeHeartbeat         Type = 0x07
+)
+
+const (
+	// MaxMessageSize is the max byte count of type+payload combined —
+	// the full range of the uint16 frame length field.
+	MaxMessageSize = 65535
+	// MaxPayloadSize is MaxMessageSize minus the 1-byte type field.
+	MaxPayloadSize = MaxMessageSize - 1
+
+	DeviceIDLen = 32
+
+	MinNameLen = 1
+	MaxNameLen = 32
+)
+
+var (
+	ErrEmptyFrame        = errors.New("protocol: frame length is zero")
+	ErrMessageTooLarge   = errors.New("protocol: message exceeds max size")
+	ErrTruncated         = errors.New("protocol: buffer shorter than declared length")
+	ErrTrailingBytes     = errors.New("protocol: unconsumed bytes after decoding payload")
+	ErrNameLen           = errors.New("protocol: name length out of range 1..32")
+	ErrInvalidHeartbeat  = errors.New("protocol: heartbeat payload must be 0 or 4 bytes")
+	ErrTooManyCandidates = errors.New("protocol: candidate count exceeds byte 0..255 range or payload")
+)
+
+// --- Framing ---
+
+// EncodeFrame returns the wire bytes for a frame: 2B length + type + payload.
+func EncodeFrame(typ Type, payload []byte) ([]byte, error) {
+	if len(payload) > MaxPayloadSize {
+		return nil, fmt.Errorf("%w: payload %d bytes, max %d", ErrMessageTooLarge, len(payload), MaxPayloadSize)
+	}
+	msgLen := 1 + len(payload)
+
+	buf := make([]byte, 2+msgLen)
+	binary.BigEndian.PutUint16(buf[0:2], uint16(msgLen))
+	buf[2] = byte(typ)
+	copy(buf[3:], payload)
+	return buf, nil
+}
+
+// DecodeFrame parses a single frame from the front of buf.
+// Returns the message type, the payload slice (a sub-slice of buf, not
+// copied), and the total number of bytes consumed from buf.
+func DecodeFrame(buf []byte) (typ Type, payload []byte, consumed int, err error) {
+	if len(buf) < 2 {
+		return 0, nil, 0, ErrTruncated
+	}
+	msgLen := binary.BigEndian.Uint16(buf[0:2])
+	if msgLen == 0 {
+		return 0, nil, 0, ErrEmptyFrame
+	}
+	total := 2 + int(msgLen)
+	if len(buf) < total {
+		return 0, nil, 0, ErrTruncated
+	}
+	typ = Type(buf[2])
+	payload = buf[3:total]
+	return typ, payload, total, nil
+}
+
+// --- Length-prefixed strings ---
+
+// putName appends a 1-byte-length-prefixed name to buf. Caller validates
+// len(name) is in range first.
+func putName(buf []byte, name string) []byte {
+	buf = append(buf, byte(len(name)))
+	buf = append(buf, name...)
+	return buf
+}
+
+func validateName(name string) error {
+	if len(name) < MinNameLen || len(name) > MaxNameLen {
+		return fmt.Errorf("%w: got %d", ErrNameLen, len(name))
+	}
+	return nil
+}
+
+// getName reads a 1-byte-length-prefixed name from the front of buf.
+// Returns the name and the number of bytes consumed.
+func getName(buf []byte) (name string, consumed int, err error) {
+	if len(buf) < 1 {
+		return "", 0, ErrTruncated
+	}
+	n := int(buf[0])
+	if n < MinNameLen || n > MaxNameLen {
+		return "", 0, fmt.Errorf("%w: got %d", ErrNameLen, n)
+	}
+	if len(buf) < 1+n {
+		return "", 0, ErrTruncated
+	}
+	return string(buf[1 : 1+n]), 1 + n, nil
+}
+
+// --- REGISTER ---
+
+type Register struct {
+	DeviceID [DeviceIDLen]byte
+	Name     string
+}
+
+func (m Register) Encode() ([]byte, error) {
+	if err := validateName(m.Name); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, DeviceIDLen+1+len(m.Name))
+	buf = append(buf, m.DeviceID[:]...)
+	buf = putName(buf, m.Name)
+	return buf, nil
+}
+
+func DecodeRegister(payload []byte) (Register, error) {
+	if len(payload) < DeviceIDLen {
+		return Register{}, ErrTruncated
+	}
+	var m Register
+	copy(m.DeviceID[:], payload[:DeviceIDLen])
+	name, n, err := getName(payload[DeviceIDLen:])
+	if err != nil {
+		return Register{}, err
+	}
+	if DeviceIDLen+n != len(payload) {
+		return Register{}, ErrTrailingBytes
+	}
+	m.Name = name
+	return m, nil
+}
+
+// --- CONNECT_REQUEST ---
+
+type ConnectRequest struct {
+	TargetName string
+}
+
+func (m ConnectRequest) Encode() ([]byte, error) {
+	if err := validateName(m.TargetName); err != nil {
+		return nil, err
+	}
+	return putName(nil, m.TargetName), nil
+}
+
+func DecodeConnectRequest(payload []byte) (ConnectRequest, error) {
+	name, n, err := getName(payload)
+	if err != nil {
+		return ConnectRequest{}, err
+	}
+	if n != len(payload) {
+		return ConnectRequest{}, ErrTrailingBytes
+	}
+	return ConnectRequest{TargetName: name}, nil
+}
+
+// --- NOTIFY ---
+
+type Notify struct {
+	RequestID         uint16
+	RequesterName     string
+	RequesterDeviceID [DeviceIDLen]byte
+}
+
+func (m Notify) Encode() ([]byte, error) {
+	if err := validateName(m.RequesterName); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 2, 2+1+len(m.RequesterName)+DeviceIDLen)
+	binary.BigEndian.PutUint16(buf[0:2], m.RequestID)
+	buf = putName(buf, m.RequesterName)
+	buf = append(buf, m.RequesterDeviceID[:]...)
+	return buf, nil
+}
+
+func DecodeNotify(payload []byte) (Notify, error) {
+	if len(payload) < 2 {
+		return Notify{}, ErrTruncated
+	}
+	var m Notify
+	m.RequestID = binary.BigEndian.Uint16(payload[0:2])
+	name, n, err := getName(payload[2:])
+	if err != nil {
+		return Notify{}, err
+	}
+	rest := payload[2+n:]
+	if len(rest) != DeviceIDLen {
+		if len(rest) < DeviceIDLen {
+			return Notify{}, ErrTruncated
+		}
+		return Notify{}, ErrTrailingBytes
+	}
+	m.RequesterName = name
+	copy(m.RequesterDeviceID[:], rest)
+	return m, nil
+}
+
+// --- APPROVE / DENY ---
+//
+// Both share the same payload shape (just request_id); only the frame's
+// type byte distinguishes them.
+
+func encodeRequestID(id uint16) []byte {
+	buf := make([]byte, 2)
+	binary.BigEndian.PutUint16(buf, id)
+	return buf
+}
+
+func decodeRequestID(payload []byte) (uint16, error) {
+	if len(payload) < 2 {
+		return 0, ErrTruncated
+	}
+	if len(payload) > 2 {
+		return 0, ErrTrailingBytes
+	}
+	return binary.BigEndian.Uint16(payload), nil
+}
+
+type Approve struct {
+	RequestID uint16
+}
+
+func (m Approve) Encode() []byte { return encodeRequestID(m.RequestID) }
+
+func DecodeApprove(payload []byte) (Approve, error) {
+	id, err := decodeRequestID(payload)
+	if err != nil {
+		return Approve{}, err
+	}
+	return Approve{RequestID: id}, nil
+}
+
+type Deny struct {
+	RequestID uint16
+}
+
+func (m Deny) Encode() []byte { return encodeRequestID(m.RequestID) }
+
+func DecodeDeny(payload []byte) (Deny, error) {
+	id, err := decodeRequestID(payload)
+	if err != nil {
+		return Deny{}, err
+	}
+	return Deny{RequestID: id}, nil
+}
+
+// --- CANDIDATE_EXCHANGE ---
+
+type CandidateExchange struct {
+	RequestID  uint16
+	Candidates []string
+}
+
+func (m CandidateExchange) Encode() ([]byte, error) {
+	if len(m.Candidates) > 255 {
+		return nil, ErrTooManyCandidates
+	}
+	buf := make([]byte, 3)
+	binary.BigEndian.PutUint16(buf[0:2], m.RequestID)
+	buf[2] = byte(len(m.Candidates))
+	for _, c := range m.Candidates {
+		if len(c) > 65535 {
+			return nil, fmt.Errorf("%w: candidate string %d bytes", ErrMessageTooLarge, len(c))
+		}
+		lenBuf := make([]byte, 2)
+		binary.BigEndian.PutUint16(lenBuf, uint16(len(c)))
+		buf = append(buf, lenBuf...)
+		buf = append(buf, c...)
+	}
+	return buf, nil
+}
+
+func DecodeCandidateExchange(payload []byte) (CandidateExchange, error) {
+	if len(payload) < 3 {
+		return CandidateExchange{}, ErrTruncated
+	}
+	var m CandidateExchange
+	m.RequestID = binary.BigEndian.Uint16(payload[0:2])
+	count := int(payload[2])
+	rest := payload[3:]
+	m.Candidates = make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		if len(rest) < 2 {
+			return CandidateExchange{}, ErrTruncated
+		}
+		clen := int(binary.BigEndian.Uint16(rest[0:2]))
+		rest = rest[2:]
+		if len(rest) < clen {
+			return CandidateExchange{}, ErrTruncated
+		}
+		m.Candidates = append(m.Candidates, string(rest[:clen]))
+		rest = rest[clen:]
+	}
+	if len(rest) != 0 {
+		return CandidateExchange{}, ErrTrailingBytes
+	}
+	return m, nil
+}
+
+// --- HEARTBEAT ---
+
+// Heartbeat is empty (Nonce == nil) or carries a 4-byte nonce.
+type Heartbeat struct {
+	Nonce *uint32
+}
+
+func (m Heartbeat) Encode() []byte {
+	if m.Nonce == nil {
+		return nil
+	}
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint32(buf, *m.Nonce)
+	return buf
+}
+
+func DecodeHeartbeat(payload []byte) (Heartbeat, error) {
+	switch len(payload) {
+	case 0:
+		return Heartbeat{}, nil
+	case 4:
+		n := binary.BigEndian.Uint32(payload)
+		return Heartbeat{Nonce: &n}, nil
+	default:
+		return Heartbeat{}, ErrInvalidHeartbeat
+	}
+}
