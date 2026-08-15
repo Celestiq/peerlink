@@ -1,0 +1,13 @@
+# ESP-IDF build artifacts
+examples/*/build/
+examples/*/sdkconfig
+examples/*/sdkconfig.old
+examples/*/managed_components/
+examples/*/dependencies.lock
+
+# Go
+rendezvous/rendezvous
+/tmp/
+
+# macOS
+.DS_Store
