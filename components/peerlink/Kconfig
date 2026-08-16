@@ -68,4 +68,29 @@ menu "PeerLink"
         help
             See CONFIG_PEERLINK_TURN_USERNAME.
 
+    config PEERLINK_RX_QUEUE_DEPTH
+        int "Receive queue depth (items)"
+        default 16
+        range 1 64
+        help
+            Depth of PeerLink's single, device-wide receive queue (shared
+            across every connected peer -- see peerlink_receive()), not
+            one queue per connection. Sized in items, not bytes -- total
+            RAM cost is roughly depth * CONFIG_PEERLINK_RX_ITEM_MAX_LEN.
+            On overflow the new item is dropped without blocking the
+            producer, and peerlink_get_dropped_count() increments.
+
+    config PEERLINK_RX_ITEM_MAX_LEN
+        int "Receive item max payload length (bytes)"
+        default 512
+        range 64 1500
+        help
+            Max payload bytes retained per item in the shared receive
+            queue. v0.1 has no fragmentation/reliability layer, so this is
+            a hard per-message cap: a single peer message larger than this
+            is dropped (and counted via peerlink_get_dropped_count()), not
+            truncated. Raise this (up to CONFIG_JUICE_BUFFER_SIZE, 1500 by
+            default) if your application sends larger unfragmented
+            messages.
+
 endmenu

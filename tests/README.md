@@ -27,3 +27,4 @@ Both steps 1 and 3 are jobs of the same `peerlink-tester` subagent — see its d
 | [Phase 3 — rendezvous server core](plans/phase3-rendezvous-server-core.md) | done |
 | [Phase 4 — RS client (on-device)](plans/phase4-rs-client-ondevice.md) | done |
 | [Phase 5 — ICE orchestration](plans/phase5-ice-orchestration.md) | done |
+| [Phase 6 — PeerLink public API](plans/phase6-public-api.md) | done |

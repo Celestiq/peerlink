@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "peerlink_rs_client.h"
@@ -36,6 +37,128 @@ static peerlink_turn_credential_resolver_t s_turn_resolver = default_turn_creden
 void peerlink_ice_set_turn_credential_resolver(peerlink_turn_credential_resolver_t resolver)
 {
     s_turn_resolver = resolver ? resolver : default_turn_credential_resolver;
+}
+
+/* --- Phase 6: connection state machine --- */
+
+static peerlink_state_cb_t s_state_cb = NULL;
+static void *s_state_cb_ctx = NULL;
+
+void peerlink_ice_set_state_callback(peerlink_state_cb_t cb, void *ctx)
+{
+    s_state_cb = cb;
+    s_state_cb_ctx = ctx;
+}
+
+void peerlink_ice_set_conn_state(peerlink_ice_session_t *session, peerlink_conn_state_t new_state)
+{
+    xSemaphoreTake(session->mutex, portMAX_DELAY);
+    bool advanced = new_state > session->conn_state;
+    if (advanced) {
+        session->conn_state = new_state;
+    }
+    xSemaphoreGive(session->mutex);
+
+    if (advanced) {
+        ESP_LOGI(TAG, "conn_state -> %d", (int)new_state);
+        if (s_state_cb != NULL) {
+            s_state_cb(new_state, s_state_cb_ctx);
+        }
+    }
+}
+
+peerlink_conn_state_t peerlink_ice_get_conn_state(peerlink_ice_session_t *session)
+{
+    xSemaphoreTake(session->mutex, portMAX_DELAY);
+    peerlink_conn_state_t state = session->conn_state;
+    xSemaphoreGive(session->mutex);
+    return state;
+}
+
+static void connect_timeout_task(void *arg)
+{
+    peerlink_ice_session_t *session = (peerlink_ice_session_t *)arg;
+    vTaskDelay(pdMS_TO_TICKS(PEERLINK_ICE_CONNECT_TIMEOUT_MS));
+
+    /* FAILED's ordinal is the highest in peerlink_conn_state_t, so the
+     * monotonic-advance rule in peerlink_ice_set_conn_state() alone can't
+     * stop a stale timeout from clobbering an already-successful
+     * connection -- this explicit check is what protects CONNECTED. */
+    if (peerlink_ice_get_conn_state(session) != PEERLINK_CONN_STATE_CONNECTED) {
+        ESP_LOGW(TAG, "connect timeout elapsed (%d ms) without reaching CONNECTED",
+                 PEERLINK_ICE_CONNECT_TIMEOUT_MS);
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_FAILED);
+    }
+    vTaskDelete(NULL);
+}
+
+void peerlink_ice_arm_connect_timeout(peerlink_ice_session_t *session)
+{
+    BaseType_t ok = xTaskCreate(connect_timeout_task, "peerlink_ice_conn_to", 3072, session,
+                                 tskIDLE_PRIORITY + 1, NULL);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "failed to create connect-timeout task");
+    }
+}
+
+esp_err_t peerlink_ice_send(peerlink_ice_session_t *session, const uint8_t *data, size_t len)
+{
+    if (session == NULL || session->agent == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (peerlink_ice_get_conn_state(session) != PEERLINK_CONN_STATE_CONNECTED) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int ret = juice_send(session->agent, (const char *)data, len);
+    if (ret != JUICE_ERR_SUCCESS) {
+        ESP_LOGE(TAG, "juice_send failed: %d", ret);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+/* --- Phase 6: shared receive queue ---
+ *
+ * One queue for every connected device (not one per session/connection),
+ * created once in peerlink_ice_init(). on_recv() (libjuice's own task)
+ * pushes with a zero timeout and never blocks; peerlink_ice_receive()
+ * pulls on the app's own task/pace. s_dropped_count is written from
+ * on_recv() and read from peerlink_ice_get_dropped_count() -- different
+ * tasks, so both go through the same spinlock rather than a plain
+ * increment/read (v0.1 has exactly one ICE session/writer today, but this
+ * makes it correct on both ESP32 cores now rather than needing revisiting
+ * when v0.2 grows the registry past one session/writer task). */
+static QueueHandle_t s_rx_queue = NULL;
+static portMUX_TYPE s_dropped_count_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_dropped_count = 0;
+
+static void increment_dropped_count(void)
+{
+    portENTER_CRITICAL(&s_dropped_count_mux);
+    s_dropped_count++;
+    portEXIT_CRITICAL(&s_dropped_count_mux);
+}
+
+uint32_t peerlink_ice_get_dropped_count(void)
+{
+    portENTER_CRITICAL(&s_dropped_count_mux);
+    uint32_t count = s_dropped_count;
+    portEXIT_CRITICAL(&s_dropped_count_mux);
+    return count;
+}
+
+esp_err_t peerlink_ice_receive(peerlink_rx_item_t *out_item, uint32_t timeout_ms)
+{
+    if (s_rx_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    TickType_t ticks = (timeout_ms == UINT32_MAX) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    if (xQueueReceive(s_rx_queue, out_item, ticks) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
 }
 
 /* Sends the session's gathered local candidates as one batched
@@ -120,22 +243,59 @@ static void on_state_changed(juice_agent_t *agent, juice_state_t state, void *us
     xSemaphoreGive(session->mutex);
 
     ESP_LOGI(TAG, "ICE state -> %s", juice_state_to_string(state));
+
+    /* Maps libjuice's raw state to the Phase 6 conn_state machine, through
+     * the same monotonic-advance setter every other trigger point uses.
+     * JUICE_STATE_GATHERING has no mapping. Unlike the connect-timeout
+     * task, FAILED/DISCONNECTED here are applied unconditionally (via the
+     * normal setter) -- this is libjuice's own authoritative report that
+     * connectivity actually failed/dropped, not a stale guess, so it's
+     * correct for it to override even a prior CONNECTED. */
+    switch (state) {
+    case JUICE_STATE_CONNECTING:
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_CONNECTING);
+        break;
+    case JUICE_STATE_CONNECTED:
+    case JUICE_STATE_COMPLETED:
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_CONNECTED);
+        break;
+    case JUICE_STATE_FAILED:
+    case JUICE_STATE_DISCONNECTED:
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_FAILED);
+        break;
+    default:
+        break;
+    }
 }
 
 static void on_recv(juice_agent_t *agent, const char *data, size_t size, void *user_ptr)
 {
     (void)agent;
-    (void)data;
     peerlink_ice_session_t *session = (peerlink_ice_session_t *)user_ptr;
 
-    /* Delivering received bytes to the application is Phase 6's job
-     * (peerlink_send()'s receive-side counterpart, wired to this same
-     * cb_recv per the "ICE succeeding is the connection" decision). This
-     * still needs the session mutex since it fires from libjuice's own
-     * task context, same as every other callback here. */
+    if (size > CONFIG_PEERLINK_RX_ITEM_MAX_LEN) {
+        ESP_LOGW(TAG, "received %u bytes, exceeds CONFIG_PEERLINK_RX_ITEM_MAX_LEN (%d), dropping",
+                 (unsigned)size, CONFIG_PEERLINK_RX_ITEM_MAX_LEN);
+        increment_dropped_count();
+        return;
+    }
+
+    /* Copied into a plain struct (no pointer into libjuice's own buffer
+     * queued) so on_recv can return and libjuice can reuse that buffer
+     * immediately -- the queue send below is non-blocking regardless. */
+    peerlink_rx_item_t item;
+    memcpy(item.data, data, size);
+    item.len = size;
+
     xSemaphoreTake(session->mutex, portMAX_DELAY);
-    ESP_LOGI(TAG, "received %u bytes from peer (Phase 6 will deliver to app)", (unsigned)size);
+    snprintf(item.peer_name, sizeof(item.peer_name), "%s", session->peer_name);
     xSemaphoreGive(session->mutex);
+
+    if (s_rx_queue == NULL || xQueueSend(s_rx_queue, &item, 0) != pdTRUE) {
+        increment_dropped_count();
+        ESP_LOGW(TAG, "RX queue full or unavailable, dropping %u bytes from %s",
+                 (unsigned)size, item.peer_name);
+    }
 }
 
 static void gathering_timeout_task(void *arg)
@@ -246,11 +406,23 @@ esp_err_t peerlink_ice_init(const char *stun_host, uint16_t stun_port)
     }
     memcpy(s_stun_host, stun_host, len + 1);
     s_stun_port = stun_port;
+
+    /* One queue for every connected device (Phase 6 design) -- created
+     * once here, ahead of the first session below, rather than per
+     * peerlink_ice_get_or_create() call. */
+    s_rx_queue = xQueueCreate(CONFIG_PEERLINK_RX_QUEUE_DEPTH, sizeof(peerlink_rx_item_t));
+    if (s_rx_queue == NULL) {
+        ESP_LOGE(TAG, "failed to create RX queue (depth %d)", CONFIG_PEERLINK_RX_QUEUE_DEPTH);
+        return ESP_ERR_NO_MEM;
+    }
+
     s_ice_initialized = true;
 
     peerlink_ice_session_t *session = peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
     if (session == NULL) {
         s_ice_initialized = false;
+        vQueueDelete(s_rx_queue);
+        s_rx_queue = NULL;
         return ESP_FAIL;
     }
 
@@ -292,6 +464,16 @@ esp_err_t peerlink_ice_add_remote_candidates(peerlink_ice_session_t *session,
     /* No trickle-ICE in the wire protocol -- one CANDIDATE_EXCHANGE batch
      * is everything the remote side has. */
     juice_set_remote_gathering_done(session->agent);
+
+    /* Deliberately not set on the local-send path (try_send_candidates_once)
+     * -- local gathering/send happens eagerly at boot regardless of
+     * whether a connect attempt is in progress, so it isn't a meaningful
+     * "this attempt is now exchanging candidates" signal. Receiving the
+     * peer's batch, here, is -- by the time this fires, REQUESTING has
+     * already been set (by peerlink_connect() or the NOTIFY handler),
+     * since CANDIDATE_EXCHANGE only arrives after the RS relays it
+     * following an approval that necessarily followed one of those. */
+    peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_EXCHANGING_CANDIDATES);
 
     return ESP_OK;
 }

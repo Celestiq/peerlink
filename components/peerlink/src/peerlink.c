@@ -246,15 +246,55 @@ esp_err_t peerlink_set_stun_address(const char *host, uint16_t port)
     return ESP_OK;
 }
 
+void peerlink_set_state_callback(peerlink_state_cb_t cb, void *ctx)
+{
+    peerlink_ice_set_state_callback(cb, ctx);
+}
+
 esp_err_t peerlink_connect(const char *peer_name)
 {
-    return peerlink_rsclient_send_connect_request(peer_name);
+    /* v0.1's registry has exactly one, always-known placeholder session
+     * regardless of peer_name (same simplification the CANDIDATE_EXCHANGE
+     * handler already relies on) -- peer_name only goes out on the wire
+     * in CONNECT_REQUEST below. */
+    peerlink_ice_session_t *session = peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
+    if (session == NULL) {
+        return ESP_FAIL;
+    }
+
+    peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_REGISTERING);
+
+    if (!peerlink_rsclient_is_connected()) {
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_FAILED);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = peerlink_rsclient_send_connect_request(peer_name);
+    if (err != ESP_OK) {
+        peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_FAILED);
+        return err;
+    }
+
+    peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_REQUESTING);
+    peerlink_ice_arm_connect_timeout(session);
+    return ESP_OK;
 }
 
 esp_err_t peerlink_send(const uint8_t *data, size_t len)
 {
-    (void)data;
-    (void)len;
-    ESP_LOGI(TAG, "peerlink_send: not yet implemented (Phase 6)");
-    return ESP_ERR_NOT_SUPPORTED;
+    peerlink_ice_session_t *session = peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
+    if (session == NULL) {
+        return ESP_FAIL;
+    }
+    return peerlink_ice_send(session, data, len);
+}
+
+esp_err_t peerlink_receive(peerlink_rx_item_t *out_item, uint32_t timeout_ms)
+{
+    return peerlink_ice_receive(out_item, timeout_ms);
+}
+
+uint32_t peerlink_get_dropped_count(void)
+{
+    return peerlink_ice_get_dropped_count();
 }

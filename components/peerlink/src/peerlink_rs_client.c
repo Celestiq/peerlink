@@ -188,6 +188,20 @@ static bool handle_frame(peerlink_msg_type_t type, const uint8_t *payload, size_
         } else {
             ESP_LOGE(TAG, "failed to encode APPROVE: %d", resp_len);
         }
+
+        /* Receiver side of the Phase 6 connect state machine -- mirrors
+         * peerlink_connect()'s initiator-side transitions. Wiring this
+         * doesn't gate the auto-approve above: APPROVE is still sent even
+         * if session lookup/creation fails here. */
+        peerlink_ice_session_t *session =
+            peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
+        if (session != NULL) {
+            peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_REGISTERING);
+            peerlink_ice_set_conn_state(session, PEERLINK_CONN_STATE_REQUESTING);
+            peerlink_ice_arm_connect_timeout(session);
+        } else {
+            ESP_LOGW(TAG, "no ICE session available to track connect state for NOTIFY");
+        }
         return true;
     }
     case PEERLINK_MSG_CANDIDATE_EXCHANGE: {
