@@ -56,6 +56,20 @@ bool peerlink_rsclient_is_connected(void);
  */
 esp_err_t peerlink_rsclient_send_connect_request(const char *target_name);
 
+/*
+ * Sends a CANDIDATE_EXCHANGE with request_id=0 over the RS connection --
+ * the RS does not validate this field against a pending request for the
+ * sender's own side (see docs/WIRE_PROTOCOL.md), so a fixed placeholder
+ * is spec-compliant for the eager, unprompted send peerlink_ice triggers
+ * once local gathering is done enough. Safe to call from any task, same
+ * mutex-serialization guarantee as peerlink_rsclient_send_connect_request.
+ *
+ * ESP_ERR_INVALID_STATE if the RS connection isn't up.
+ */
+esp_err_t peerlink_rsclient_send_candidate_exchange(const uint8_t *const *candidates,
+                                                      const uint16_t *candidate_lens,
+                                                      uint8_t count);
+
 #ifdef __cplusplus
 }
 #endif

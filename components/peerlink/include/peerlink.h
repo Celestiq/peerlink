@@ -44,6 +44,16 @@ esp_err_t peerlink_reset_identity(void);
  */
 esp_err_t peerlink_set_rs_address(const char *host, uint16_t port);
 
+/*
+ * Overrides the STUN/TURN (coturn) server address peerlink_init() points
+ * libjuice at for ICE candidate gathering, in place of the
+ * CONFIG_PEERLINK_STUN_HOST/CONFIG_PEERLINK_STUN_PORT Kconfig defaults.
+ * Must be called before peerlink_init() -- returns ESP_ERR_INVALID_STATE
+ * if ICE gathering has already started. Same non-persistence caveats as
+ * peerlink_set_rs_address().
+ */
+esp_err_t peerlink_set_stun_address(const char *host, uint16_t port);
+
 /**
  * Sends CONNECT_REQUEST for peer_name over the device's live Rendezvous
  * Server connection (established eagerly inside peerlink_init()).

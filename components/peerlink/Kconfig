@@ -30,4 +30,42 @@ menu "PeerLink"
             runtime-override / non-persistence caveats as
             CONFIG_PEERLINK_RS_HOST.
 
+    config PEERLINK_STUN_HOST
+        string "STUN/TURN server host"
+        default "127.0.0.1"
+        help
+            Hostname or IP address of the coturn (STUN+TURN) server
+            libjuice points at for candidate gathering and relay
+            fallback. Can be overridden at runtime via
+            peerlink_set_stun_address(), which must be called before
+            peerlink_init(). Same non-persistence caveats as
+            CONFIG_PEERLINK_RS_HOST.
+
+    config PEERLINK_STUN_PORT
+        int "STUN/TURN server port"
+        default 3478
+        range 1 65535
+        help
+            Port coturn listens on for both STUN and TURN (matches
+            infra/coturn/turnserver.conf's listening-port). Same
+            runtime-override / non-persistence caveats as
+            CONFIG_PEERLINK_STUN_HOST.
+
+    config PEERLINK_TURN_USERNAME
+        string "TURN username (v0.1 shared credential)"
+        default "peerlink"
+        help
+            Static shared TURN credential used by the default
+            peerlink_turn_credential_resolver_t (matches
+            infra/coturn/turnserver.conf's dev user). Real per-device
+            credentials are v0.1.1 -- plug in a different resolver via
+            peerlink_ice_set_turn_credential_resolver() without touching
+            anything that calls into that interface.
+
+    config PEERLINK_TURN_PASSWORD
+        string "TURN password (v0.1 shared credential)"
+        default "devsecret"
+        help
+            See CONFIG_PEERLINK_TURN_USERNAME.
+
 endmenu

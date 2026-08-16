@@ -9,6 +9,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "peerlink_ice.h"
 #include "peerlink_identity.h"
 #include "peerlink_rs_client.h"
 
@@ -27,6 +28,12 @@ static uint8_t s_device_id[PEERLINK_IDENTITY_DEVICE_ID_LEN];
 static bool s_rs_address_overridden = false;
 static char s_rs_host[PEERLINK_RS_HOST_MAX_LEN];
 static uint16_t s_rs_port;
+
+/* Same sizing/override-precedence pattern as PEERLINK_RS_HOST_MAX_LEN. */
+#define PEERLINK_STUN_HOST_MAX_LEN 128
+static bool s_stun_address_overridden = false;
+static char s_stun_host[PEERLINK_STUN_HOST_MAX_LEN];
+static uint16_t s_stun_port;
 
 static esp_err_t ensure_nvs_ready(void)
 {
@@ -137,6 +144,20 @@ esp_err_t peerlink_init(void)
     s_identity_ready = true;
     ESP_LOGI(TAG, "peerlink_init: identity ready");
 
+    const char *stun_host = s_stun_address_overridden ? s_stun_host : CONFIG_PEERLINK_STUN_HOST;
+    uint16_t stun_port = s_stun_address_overridden ? s_stun_port : (uint16_t)CONFIG_PEERLINK_STUN_PORT;
+
+    /* Kicked off before the (blocking, up to 10s) RS connect below so ICE
+     * gathering genuinely runs in parallel with it, in libjuice's own
+     * background FreeRTOS task -- matches the Phase 5 design decision. */
+    err = peerlink_ice_init(stun_host, stun_port);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "peerlink_ice_init(%s:%u) failed: %s", stun_host,
+                 (unsigned int)stun_port, esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "peerlink_init: ICE gathering started");
+
     const char *rs_host = s_rs_address_overridden ? s_rs_host : CONFIG_PEERLINK_RS_HOST;
     uint16_t rs_port = s_rs_address_overridden ? s_rs_port : (uint16_t)CONFIG_PEERLINK_RS_PORT;
 
@@ -207,6 +228,21 @@ esp_err_t peerlink_set_rs_address(const char *host, uint16_t port)
     memcpy(s_rs_host, host, len + 1);
     s_rs_port = port;
     s_rs_address_overridden = true;
+    return ESP_OK;
+}
+
+esp_err_t peerlink_set_stun_address(const char *host, uint16_t port)
+{
+    if (peerlink_ice_is_initialized()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t len = strlen(host);
+    if (len == 0 || len >= PEERLINK_STUN_HOST_MAX_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(s_stun_host, host, len + 1);
+    s_stun_port = port;
+    s_stun_address_overridden = true;
     return ESP_OK;
 }
 

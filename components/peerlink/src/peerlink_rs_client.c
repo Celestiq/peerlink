@@ -11,23 +11,38 @@
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 
+#include "peerlink_ice.h"
 #include "peerlink_protocol.h"
 
 static const char *TAG = "peerlink_rs";
 
-/* Sized against CANDIDATE_EXCHANGE, the largest realistic message (~8
- * candidates x ~100-byte SDP-style strings + header overhead, ~811 bytes
- * worst case) with headroom. No per-message dynamic allocation. */
-#define RX_BUF_LEN 1024
+/* Worst-case CANDIDATE_EXCHANGE frame, computed from the actual vendored
+ * limits rather than assumed from typical SDP string lengths (a candidate
+ * can legitimately use the full JUICE_MAX_CANDIDATE_SDP_STRING_LEN-1
+ * bytes libjuice allows, not just the ~100 realistic bytes seen in
+ * practice): request_id (2B) + count (1B) + PEERLINK_ICE_MAX_CANDIDATES x
+ * (2B length prefix + up to JUICE_MAX_CANDIDATE_SDP_STRING_LEN-1 bytes of
+ * candidate data) + the 3B frame header (2B length + 1B type). This is
+ * also the largest message either buffer below ever needs to hold --
+ * REGISTER/CONNECT_REQUEST/APPROVE/HEARTBEAT all top out far smaller
+ * (REGISTER's 32 + 1 + 32 = 65 bytes). No per-message dynamic
+ * allocation. */
+#define PEERLINK_RS_CANDIDATE_EXCHANGE_FRAME_MAX                                                 \
+    (2 + 1 +                                                                                     \
+     PEERLINK_ICE_MAX_CANDIDATES * (2 + (JUICE_MAX_CANDIDATE_SDP_STRING_LEN - 1)) +               \
+     PEERLINK_PROTO_FRAME_HEADER_LEN + 1)
+
+#define RX_BUF_LEN PEERLINK_RS_CANDIDATE_EXCHANGE_FRAME_MAX
 #define RECV_CHUNK_LEN 256
-/* Outgoing messages this module ever builds (REGISTER, CONNECT_REQUEST,
- * APPROVE, HEARTBEAT) top out around REGISTER's 32 + 1 + 32 = 65 bytes. */
-#define SEND_BUF_LEN 128
+#define SEND_BUF_LEN PEERLINK_RS_CANDIDATE_EXCHANGE_FRAME_MAX
 
 #define HEARTBEAT_INTERVAL_MS 30000
 #define CONNECT_TIMEOUT_MS 10000
 #define RECV_POLL_TIMEOUT_MS 1000
-#define RS_TASK_STACK_SIZE 4096
+/* send_frame()'s own SEND_BUF_LEN-sized stack buffer needs real headroom
+ * now that SEND_BUF_LEN covers the CANDIDATE_EXCHANGE worst case rather
+ * than REGISTER's ~65 bytes. */
+#define RS_TASK_STACK_SIZE 6144
 #define RS_TASK_PRIORITY 5
 
 static int s_sock = -1;
@@ -182,9 +197,20 @@ static bool handle_frame(peerlink_msg_type_t type, const uint8_t *payload, size_
             ESP_LOGE(TAG, "failed to decode CANDIDATE_EXCHANGE: %d", err);
             return false;
         }
-        /* No ICE agent exists yet to hand these to -- that's Phase 5. */
         ESP_LOGI(TAG, "CANDIDATE_EXCHANGE: request_id=%u count=%u",
                  (unsigned int)ce.request_id, (unsigned int)ce.count);
+
+        peerlink_ice_session_t *session =
+            peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
+        if (session != NULL) {
+            esp_err_t ice_err = peerlink_ice_add_remote_candidates(session, &ce);
+            if (ice_err != ESP_OK) {
+                ESP_LOGW(TAG, "peerlink_ice_add_remote_candidates failed: %s",
+                         esp_err_to_name(ice_err));
+            }
+        } else {
+            ESP_LOGW(TAG, "no ICE session available for incoming candidates");
+        }
         return true;
     }
     case PEERLINK_MSG_HEARTBEAT: {
@@ -380,4 +406,23 @@ esp_err_t peerlink_rsclient_send_connect_request(const char *target_name)
     }
 
     return send_frame(PEERLINK_MSG_CONNECT_REQUEST, payload, (size_t)payload_len);
+}
+
+esp_err_t peerlink_rsclient_send_candidate_exchange(const uint8_t *const *candidates,
+                                                      const uint16_t *candidate_lens,
+                                                      uint8_t count)
+{
+    if (!s_connected) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint8_t payload[SEND_BUF_LEN];
+    int payload_len = peerlink_proto_encode_candidate_exchange(payload, sizeof(payload), 0, count,
+                                                                  candidates, candidate_lens);
+    if (payload_len < 0) {
+        ESP_LOGE(TAG, "encode_candidate_exchange failed: %d", payload_len);
+        return ESP_FAIL;
+    }
+
+    return send_frame(PEERLINK_MSG_CANDIDATE_EXCHANGE, payload, (size_t)payload_len);
 }
