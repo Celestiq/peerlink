@@ -1,0 +1,12 @@
+menu "PeerLink"
+
+    config PEERLINK_NAME
+        string "PeerLink device name"
+        default "peerlink-device"
+        help
+            Human-readable name this device registers under with the
+            Rendezvous Server (e.g. "device-a"). Compile-time only in
+            v0.1 — set per board via sdkconfig.defaults; there is no
+            runtime renaming API.
+
+endmenu
