@@ -32,9 +32,26 @@ esp_err_t peerlink_get_device_id(
  */
 esp_err_t peerlink_reset_identity(void);
 
+/*
+ * Overrides the Rendezvous Server address peerlink_init() connects to,
+ * in place of the CONFIG_PEERLINK_RS_HOST/CONFIG_PEERLINK_RS_PORT Kconfig
+ * defaults. Must be called before peerlink_init() — returns
+ * ESP_ERR_INVALID_STATE if the RS connection is already up. Not
+ * persisted to NVS (v0.1): resets to the Kconfig default on reboot
+ * unless overridden again each boot; address persistence/failover is
+ * v0.5 territory. host is copied internally; the caller's buffer need
+ * not outlive the call.
+ */
+esp_err_t peerlink_set_rs_address(const char *host, uint16_t port);
+
 /**
- * Establish a connection to a peer known by its registered name.
- * Implemented in Phase 6 — stubbed for now.
+ * Sends CONNECT_REQUEST for peer_name over the device's live Rendezvous
+ * Server connection (established eagerly inside peerlink_init()).
+ * Returns ESP_ERR_INVALID_STATE if that connection isn't up.
+ *
+ * Only sends the request — does not wait for approval, exchange
+ * candidates, or run ICE. Driving the full connect state machine to a
+ * usable peer connection is Phase 6.
  */
 esp_err_t peerlink_connect(const char *peer_name);
 

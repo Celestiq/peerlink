@@ -428,6 +428,118 @@ static void test_decode_heartbeat_invalid_length(void)
     }
 }
 
+/* --- ERROR --- */
+
+static void test_error_round_trip_nonempty_message(void)
+{
+    peerlink_msg_error_t m;
+    m.error_code = PEERLINK_PROTO_ERRCODE_MALFORMED_PAYLOAD;
+    memcpy(m.message, "bad payload", 11);
+    m.message_len = 11;
+
+    uint8_t buf[32];
+    int n = peerlink_proto_encode_error(buf, sizeof(buf), &m);
+    CHECK(n > 0);
+
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(buf, (size_t)n, &out) == PEERLINK_PROTO_OK);
+    CHECK(out.error_code == m.error_code);
+    CHECK(out.message_len == m.message_len);
+    CHECK(memcmp(out.message, m.message, m.message_len) == 0);
+}
+
+static void test_error_round_trip_empty_message(void)
+{
+    peerlink_msg_error_t m;
+    m.error_code = PEERLINK_PROTO_ERRCODE_UNKNOWN_TYPE;
+    m.message_len = 0;
+
+    uint8_t buf[8];
+    int n = peerlink_proto_encode_error(buf, sizeof(buf), &m);
+    CHECK(n == 2 /* error_code + 1-byte zero length prefix */);
+
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(buf, (size_t)n, &out) == PEERLINK_PROTO_OK);
+    CHECK(out.error_code == m.error_code);
+    CHECK(out.message_len == 0);
+}
+
+static void test_error_round_trip_max_length_message(void)
+{
+    peerlink_msg_error_t m;
+    m.error_code = PEERLINK_PROTO_ERRCODE_TARGET_NOT_FOUND;
+    memset(m.message, 'z', PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN);
+    m.message_len = PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN;
+
+    uint8_t buf[1 + 1 + PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN];
+    int n = peerlink_proto_encode_error(buf, sizeof(buf), &m);
+    CHECK(n == (int)sizeof(buf));
+
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(buf, (size_t)n, &out) == PEERLINK_PROTO_OK);
+    CHECK(out.error_code == m.error_code);
+    CHECK(out.message_len == PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN);
+    CHECK(memcmp(out.message, m.message, m.message_len) == 0);
+}
+
+static void test_error_all_codes_round_trip(void)
+{
+    const peerlink_proto_error_code_t codes[] = {
+        PEERLINK_PROTO_ERRCODE_UNKNOWN_TYPE,
+        PEERLINK_PROTO_ERRCODE_MALFORMED_PAYLOAD,
+        PEERLINK_PROTO_ERRCODE_NAME_TOO_LONG,
+        PEERLINK_PROTO_ERRCODE_UNKNOWN_REQUEST_ID,
+        PEERLINK_PROTO_ERRCODE_TARGET_NOT_FOUND,
+    };
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        peerlink_msg_error_t m;
+        m.error_code = (uint8_t)codes[i];
+        m.message_len = 0;
+
+        uint8_t buf[8];
+        int n = peerlink_proto_encode_error(buf, sizeof(buf), &m);
+        CHECK(n > 0);
+
+        peerlink_msg_error_t out;
+        CHECK(peerlink_proto_decode_error(buf, (size_t)n, &out) ==
+              PEERLINK_PROTO_OK);
+        CHECK(out.error_code == (uint8_t)codes[i]);
+    }
+}
+
+static void test_decode_error_truncated_missing_code(void)
+{
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(NULL, 0, &out) ==
+          PEERLINK_PROTO_ERR_TRUNCATED);
+}
+
+static void test_decode_error_truncated_message_length(void)
+{
+    /* error_code present, message length-prefix declares 5 bytes but none
+     * actually follow. */
+    uint8_t payload[2] = {(uint8_t)PEERLINK_PROTO_ERRCODE_MALFORMED_PAYLOAD,
+                           0x05};
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(payload, sizeof(payload), &out) ==
+          PEERLINK_PROTO_ERR_TRUNCATED);
+}
+
+static void test_decode_error_trailing_bytes(void)
+{
+    peerlink_msg_error_t m;
+    m.error_code = PEERLINK_PROTO_ERRCODE_UNKNOWN_REQUEST_ID;
+    memcpy(m.message, "x", 1);
+    m.message_len = 1;
+
+    uint8_t buf[8];
+    int n = peerlink_proto_encode_error(buf, sizeof(buf), &m);
+    buf[n] = 0xFF; /* extra trailing byte */
+    peerlink_msg_error_t out;
+    CHECK(peerlink_proto_decode_error(buf, (size_t)n + 1, &out) ==
+          PEERLINK_PROTO_ERR_TRAILING_BYTES);
+}
+
 int main(void)
 {
     test_frame_round_trip_small();
@@ -462,6 +574,14 @@ int main(void)
     test_heartbeat_round_trip_empty();
     test_heartbeat_round_trip_with_nonce();
     test_decode_heartbeat_invalid_length();
+
+    test_error_round_trip_nonempty_message();
+    test_error_round_trip_empty_message();
+    test_error_round_trip_max_length_message();
+    test_error_all_codes_round_trip();
+    test_decode_error_truncated_missing_code();
+    test_decode_error_truncated_message_length();
+    test_decode_error_trailing_bytes();
 
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

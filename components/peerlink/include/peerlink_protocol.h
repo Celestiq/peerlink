@@ -23,6 +23,8 @@ extern "C" {
 #define PEERLINK_PROTO_MIN_NAME_LEN 1
 #define PEERLINK_PROTO_MAX_NAME_LEN 32
 #define PEERLINK_PROTO_MAX_CANDIDATES 255
+/* Unlike name fields, an ERROR message may be empty (length 0 is valid). */
+#define PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN 255
 
 /* type + payload, the full range of the uint16 frame length field. */
 #define PEERLINK_PROTO_MAX_MESSAGE_SIZE 65535
@@ -50,7 +52,18 @@ typedef enum {
     PEERLINK_MSG_DENY = 0x05,
     PEERLINK_MSG_CANDIDATE_EXCHANGE = 0x06,
     PEERLINK_MSG_HEARTBEAT = 0x07,
+    PEERLINK_MSG_ERROR = 0x08,
 } peerlink_msg_type_t;
+
+/* 1-byte error_code enum carried in an ERROR payload. Mirrors
+ * rendezvous/internal/protocol's ErrorCode. */
+typedef enum {
+    PEERLINK_PROTO_ERRCODE_UNKNOWN_TYPE = 0x01,
+    PEERLINK_PROTO_ERRCODE_MALFORMED_PAYLOAD = 0x02,
+    PEERLINK_PROTO_ERRCODE_NAME_TOO_LONG = 0x03,
+    PEERLINK_PROTO_ERRCODE_UNKNOWN_REQUEST_ID = 0x04,
+    PEERLINK_PROTO_ERRCODE_TARGET_NOT_FOUND = 0x05,
+} peerlink_proto_error_code_t;
 
 /* --- Framing ---
  *
@@ -163,6 +176,19 @@ int peerlink_proto_encode_heartbeat(uint8_t *buf, size_t buf_len,
 int peerlink_proto_decode_heartbeat(const uint8_t *payload,
                                      size_t payload_len,
                                      peerlink_msg_heartbeat_t *out);
+
+/* --- ERROR --- */
+
+typedef struct {
+    uint8_t error_code;
+    char message[PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN]; /* not NUL-terminated */
+    uint8_t message_len; /* 0..255; unlike name fields, 0 is valid */
+} peerlink_msg_error_t;
+
+int peerlink_proto_encode_error(uint8_t *buf, size_t buf_len,
+                                 const peerlink_msg_error_t *msg);
+int peerlink_proto_decode_error(const uint8_t *payload, size_t payload_len,
+                                 peerlink_msg_error_t *out);
 
 #ifdef __cplusplus
 }

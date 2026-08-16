@@ -25,3 +25,4 @@ Both steps 1 and 3 are jobs of the same `peerlink-tester` subagent — see its d
 | [Phase 1 — wire protocol](plans/phase1-wire-protocol.md) | done |
 | [Phase 2 — device identity](plans/phase2-device-identity.md) | done |
 | [Phase 3 — rendezvous server core](plans/phase3-rendezvous-server-core.md) | done |
+| [Phase 4 — RS client (on-device)](plans/phase4-rs-client-ondevice.md) | done |

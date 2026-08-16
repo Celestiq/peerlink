@@ -9,4 +9,25 @@ menu "PeerLink"
             v0.1 — set per board via sdkconfig.defaults; there is no
             runtime renaming API.
 
+    config PEERLINK_RS_HOST
+        string "Rendezvous Server host"
+        default "127.0.0.1"
+        help
+            Hostname or IP address of the Rendezvous Server this device
+            connects to and registers with inside peerlink_init(). Can be
+            overridden at runtime via peerlink_set_rs_address(), which
+            must be called before peerlink_init(). Not persisted to NVS
+            in v0.1 — resets to this default on reboot unless overridden
+            again; address persistence/failover is v0.5 territory.
+
+    config PEERLINK_RS_PORT
+        int "Rendezvous Server port"
+        default 9000
+        range 1 65535
+        help
+            TCP port the Rendezvous Server listens on (matches the RS's
+            own default listen port, rendezvous/cmd/rendezvous). Same
+            runtime-override / non-persistence caveats as
+            CONFIG_PEERLINK_RS_HOST.
+
 endmenu

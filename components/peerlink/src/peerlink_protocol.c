@@ -29,6 +29,42 @@ static uint32_t get_u32_be(const uint8_t *p)
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* --- length-prefixed error message strings (1-byte prefix, 0..255) ---
+ * Unlike names, a zero-length message is valid, so this can't reuse
+ * put_name/get_name's 1..32 range check. */
+
+static int put_msg(uint8_t *buf, size_t buf_len, size_t *offset,
+                    const char *msg, uint8_t msg_len)
+{
+    if (*offset + 1u + msg_len > buf_len) {
+        return PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL;
+    }
+    buf[*offset] = msg_len;
+    if (msg_len > 0) {
+        memcpy(buf + *offset + 1, msg, msg_len);
+    }
+    *offset += 1u + msg_len;
+    return PEERLINK_PROTO_OK;
+}
+
+static int get_msg(const uint8_t *buf, size_t buf_len, size_t *offset,
+                    char *out_msg, uint8_t *out_len)
+{
+    if (*offset + 1u > buf_len) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    uint8_t n = buf[*offset];
+    if (*offset + 1u + n > buf_len) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    if (n > 0) {
+        memcpy(out_msg, buf + *offset + 1, n);
+    }
+    *out_len = n;
+    *offset += 1u + n;
+    return PEERLINK_PROTO_OK;
+}
+
 /* --- length-prefixed name strings (1-byte prefix, 1..32) --- */
 
 static int put_name(uint8_t *buf, size_t buf_len, size_t *offset,
@@ -334,4 +370,39 @@ int peerlink_proto_decode_heartbeat(const uint8_t *payload,
         return PEERLINK_PROTO_OK;
     }
     return PEERLINK_PROTO_ERR_INVALID_HEARTBEAT;
+}
+
+/* --- ERROR --- */
+
+int peerlink_proto_encode_error(uint8_t *buf, size_t buf_len,
+                                 const peerlink_msg_error_t *msg)
+{
+    if (buf_len < 1) {
+        return PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL;
+    }
+    buf[0] = msg->error_code;
+    size_t offset = 1;
+    int err = put_msg(buf, buf_len, &offset, msg->message, msg->message_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    return (int)offset;
+}
+
+int peerlink_proto_decode_error(const uint8_t *payload, size_t payload_len,
+                                 peerlink_msg_error_t *out)
+{
+    if (payload_len < 1) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    out->error_code = payload[0];
+    size_t offset = 1;
+    int err = get_msg(payload, payload_len, &offset, out->message, &out->message_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    if (offset != payload_len) {
+        return PEERLINK_PROTO_ERR_TRAILING_BYTES;
+    }
+    return PEERLINK_PROTO_OK;
 }

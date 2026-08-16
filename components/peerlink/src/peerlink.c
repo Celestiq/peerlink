@@ -10,14 +10,23 @@
 #include "nvs_flash.h"
 
 #include "peerlink_identity.h"
+#include "peerlink_rs_client.h"
 
 static const char *TAG = "peerlink";
 
 #define PEERLINK_NVS_NAMESPACE "peerlink"
 #define PEERLINK_NVS_KEY_PRIVKEY "privkey"
 
+/* Long enough for any realistic hostname/IP literal; peerlink_set_rs_address()
+ * rejects anything that doesn't fit rather than silently truncating. */
+#define PEERLINK_RS_HOST_MAX_LEN 128
+
 static bool s_identity_ready = false;
 static uint8_t s_device_id[PEERLINK_IDENTITY_DEVICE_ID_LEN];
+
+static bool s_rs_address_overridden = false;
+static char s_rs_host[PEERLINK_RS_HOST_MAX_LEN];
+static uint16_t s_rs_port;
 
 static esp_err_t ensure_nvs_ready(void)
 {
@@ -127,6 +136,18 @@ esp_err_t peerlink_init(void)
 
     s_identity_ready = true;
     ESP_LOGI(TAG, "peerlink_init: identity ready");
+
+    const char *rs_host = s_rs_address_overridden ? s_rs_host : CONFIG_PEERLINK_RS_HOST;
+    uint16_t rs_port = s_rs_address_overridden ? s_rs_port : (uint16_t)CONFIG_PEERLINK_RS_PORT;
+
+    err = peerlink_rsclient_start(rs_host, rs_port, s_device_id, CONFIG_PEERLINK_NAME);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "peerlink_rsclient_start(%s:%u) failed: %s", rs_host,
+                 (unsigned int)rs_port, esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "peerlink_init: RS client connected");
     return ESP_OK;
 }
 
@@ -174,10 +195,24 @@ esp_err_t peerlink_reset_identity(void)
     return err;
 }
 
+esp_err_t peerlink_set_rs_address(const char *host, uint16_t port)
+{
+    if (peerlink_rsclient_is_connected()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t len = strlen(host);
+    if (len == 0 || len >= PEERLINK_RS_HOST_MAX_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memcpy(s_rs_host, host, len + 1);
+    s_rs_port = port;
+    s_rs_address_overridden = true;
+    return ESP_OK;
+}
+
 esp_err_t peerlink_connect(const char *peer_name)
 {
-    ESP_LOGI(TAG, "peerlink_connect(%s): not yet implemented (Phase 6)", peer_name);
-    return ESP_ERR_NOT_SUPPORTED;
+    return peerlink_rsclient_send_connect_request(peer_name);
 }
 
 esp_err_t peerlink_send(const uint8_t *data, size_t len)
