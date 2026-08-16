@@ -41,10 +41,17 @@ Licensed under MPL-2.0 (file-level copyleft) — see `libjuice/LICENSE`.
 Fine to link from PeerLink's own license, disclosed here per that
 research's license note.
 
-Only `src/`, `include/`, `CMakeLists.txt`, `Kconfig`, and `LICENSE` are
-vendored — `test/`, `examples/`, `fuzzer/`, `docs/`, `.github/`, `cmake/`
-(desktop-only CMake package/install config), and `Makefile` (desktop-only)
-are dropped as irrelevant to this project's ESP-IDF-only build.
+`src/`, `include/`, `CMakeLists.txt`, `Kconfig`, and `LICENSE` are vendored
+— `test/`, `examples/`, `fuzzer/`, `docs/`, `.github/`, and `Makefile`
+(desktop-only) are dropped as irrelevant to this project's build(s).
+`cmake/LibJuiceConfig.cmake.in` was added back (sim harness, 2026-08-16):
+`third_party/libjuice/CMakeLists.txt`'s own already-portable, non-
+`ESP_PLATFORM` "Standard CMake Build" branch — unused and untouched until
+then — needs it for `configure_package_config_file()`'s install-config
+step to configure at all; without it, `sim/`'s `add_subdirectory()` of
+this same CMakeLists.txt fails to configure. Fetched verbatim from the
+pinned commit above; `cmake/Modules/` (only needed if `USE_NETTLE` is
+turned on, which this project never does) was not restored.
 
 Unlike Monocypher/SHA-256 above, libjuice is **not** folded into
 `peerlink`'s own `idf_component_register()` — it already ships as a

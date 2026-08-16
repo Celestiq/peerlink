@@ -9,5 +9,9 @@ examples/*/dependencies.lock
 rendezvous/rendezvous
 /tmp/
 
+# sim/ host build + peerlink_sim's default file-backed NVS data dir
+sim/build/
+peerlink_sim_data/
+
 # macOS
 .DS_Store

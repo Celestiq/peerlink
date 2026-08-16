@@ -461,8 +461,25 @@ esp_err_t peerlink_ice_add_remote_candidates(peerlink_ice_session_t *session,
         }
     }
 
-    /* No trickle-ICE in the wire protocol -- one CANDIDATE_EXCHANGE batch
-     * is everything the remote side has. */
+    if (ce->count == 0) {
+        /* The RS relays an empty CANDIDATE_EXCHANGE snapshot at APPROVE
+         * time (server.go's resolveRequest), before either side has
+         * necessarily gathered anything yet -- that's "nothing yet", not
+         * "the remote side has no candidates". Only a non-empty batch is
+         * authoritative that remote gathering is done: each device still
+         * only ever sends once (try_send_candidates_once), so a real
+         * batch, whenever it arrives, is genuinely everything that peer
+         * has. Marking gathering done here would be premature and, per
+         * libjuice, terminal -- a later real batch would then be
+         * rejected (JUICE_ERR_* from juice_add_remote_candidate: "Remote
+         * candidate added after remote gathering done"), exactly the
+         * live-round-trip failure the sim harness caught. */
+        return ESP_OK;
+    }
+
+    /* No trickle-ICE in the wire protocol -- the one non-empty
+     * CANDIDATE_EXCHANGE batch each peer ever sends
+     * (try_send_candidates_once) is everything they have. */
     juice_set_remote_gathering_done(session->agent);
 
     /* Deliberately not set on the local-send path (try_send_candidates_once)

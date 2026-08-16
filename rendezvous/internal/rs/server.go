@@ -319,6 +319,13 @@ func (c *connHandler) resolveRequest(id uint16, approve bool) bool {
 	requesterSess, reqOK := c.srv.sessions.Get(req.requesterDeviceID)
 	targetSess, tgtOK := c.srv.sessions.Get(req.targetDeviceID)
 	if reqOK && tgtOK {
+		// Recorded beyond this func's lifetime (the pending request itself
+		// is deleted above) so handleCandidateExchange can still relay a
+		// batch that arrives later in the connection, once each side's
+		// pendingRequest-less session can no longer resolve who its peer
+		// is any other way.
+		requesterSess.SetPeer(req.targetDeviceID)
+		targetSess.SetPeer(req.requesterDeviceID)
 		relayCandidates(id, requesterSess, targetSess) // A's candidates -> B
 		relayCandidates(id, targetSess, requesterSess) // B's candidates -> A
 	}
@@ -352,6 +359,25 @@ func (c *connHandler) handleCandidateExchange(payload []byte) bool {
 		return true // registered connections always have a session; defensive no-op
 	}
 	sess.AddCandidates(msg.Candidates)
+
+	// resolveRequest's relay only captures a snapshot at APPROVE time —
+	// typically empty, since the target auto-approves before either side
+	// has finished ICE candidate gathering (up to 5s). Relay this batch
+	// straight to the paired peer too (if the pairing is known and that
+	// peer is still connected), so candidates gathered after approval
+	// actually reach the other side instead of only ever being stored
+	// server-side.
+	if peerID, ok := sess.Peer(); ok {
+		if peerSess, ok := c.srv.sessions.Get(peerID); ok {
+			relayPayload, err := protocol.CandidateExchange{
+				RequestID:  msg.RequestID,
+				Candidates: msg.Candidates,
+			}.Encode()
+			if err == nil {
+				_ = peerSess.Send(protocol.TypeCandidateExchange, relayPayload)
+			}
+		}
+	}
 	return true
 }
 

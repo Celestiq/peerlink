@@ -18,6 +18,7 @@ type Session struct {
 
 	mu         sync.Mutex
 	candidates []string
+	peer       *[protocol.DeviceIDLen]byte
 }
 
 // NewSession wraps a live connection as a Session with no candidates yet.
@@ -39,6 +40,31 @@ func (s *Session) Candidates() []string {
 	out := make([]string, len(s.candidates))
 	copy(out, s.candidates)
 	return out
+}
+
+// SetPeer records which device_id this session is paired with, once a
+// CONNECT_REQUEST between them has been approved. The original
+// pendingRequest is deleted at approval time (Server.resolveRequest), so
+// this is what lets a CANDIDATE_EXCHANGE arriving later in the
+// connection's lifetime — e.g. once real ICE gathering finishes, well
+// after the target's auto-approve — still be relayed to the right peer.
+func (s *Session) SetPeer(peerDeviceID [protocol.DeviceIDLen]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := peerDeviceID
+	s.peer = &id
+}
+
+// Peer returns the device_id this session is paired with, if SetPeer has
+// been called.
+func (s *Session) Peer() ([protocol.DeviceIDLen]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.peer == nil {
+		var zero [protocol.DeviceIDLen]byte
+		return zero, false
+	}
+	return *s.peer, true
 }
 
 // Send frames and writes typ/payload to this session's connection. Safe
