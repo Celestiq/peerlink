@@ -297,3 +297,82 @@ func TestDecodeHeartbeat_InvalidLength(t *testing.T) {
 		}
 	}
 }
+
+// --- ERROR ---
+
+func TestError_RoundTrip(t *testing.T) {
+	m := Error{Code: ErrCodeMalformedPayload, Message: "bad frame"}
+	payload, err := m.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, err := DecodeError(payload)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got != m {
+		t.Errorf("got %+v, want %+v", got, m)
+	}
+}
+
+func TestError_RoundTrip_EmptyMessage(t *testing.T) {
+	// Unlike a name field, a zero-length message is valid for ERROR.
+	m := Error{Code: ErrCodeTargetNotFound, Message: ""}
+	payload, err := m.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, err := DecodeError(payload)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got != m {
+		t.Errorf("got %+v, want %+v", got, m)
+	}
+}
+
+func TestError_AllStarterCodesRoundTrip(t *testing.T) {
+	codes := []ErrorCode{
+		ErrCodeUnknownType,
+		ErrCodeMalformedPayload,
+		ErrCodeNameTooLong,
+		ErrCodeUnknownRequestID,
+		ErrCodeTargetNotFound,
+	}
+	for _, code := range codes {
+		m := Error{Code: code, Message: "detail"}
+		payload, err := m.Encode()
+		if err != nil {
+			t.Fatalf("code %v: Encode: %v", code, err)
+		}
+		got, err := DecodeError(payload)
+		if err != nil {
+			t.Fatalf("code %v: Decode: %v", code, err)
+		}
+		if got.Code != code {
+			t.Errorf("code %v: got %v", code, got.Code)
+		}
+	}
+}
+
+func TestDecodeError_Truncated(t *testing.T) {
+	cases := [][]byte{
+		nil,                                     // no bytes at all
+		{byte(ErrCodeUnknownType)},              // code only, missing message length byte
+		{byte(ErrCodeUnknownType), 5, 'a', 'b'}, // message length says 5, only 2 bytes present
+	}
+	for _, payload := range cases {
+		if _, err := DecodeError(payload); !errors.Is(err, ErrTruncated) {
+			t.Errorf("payload=%v: err = %v, want ErrTruncated", payload, err)
+		}
+	}
+}
+
+func TestDecodeError_TrailingBytes(t *testing.T) {
+	m := Error{Code: ErrCodeMalformedPayload, Message: "x"}
+	payload, _ := m.Encode()
+	payload = append(payload, 0xFF)
+	if _, err := DecodeError(payload); !errors.Is(err, ErrTrailingBytes) {
+		t.Fatalf("err = %v, want ErrTrailingBytes", err)
+	}
+}

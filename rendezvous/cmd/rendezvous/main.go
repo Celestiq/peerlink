@@ -1,23 +1,25 @@
 // Command rendezvous is the PeerLink Rendezvous Server (RS).
 //
-// Phase 0 scope: a bare TCP listener that accepts and logs connections.
-// Wire protocol handling (register/connect-request/notify/approve/deny/
-// candidate-exchange/heartbeat) lands in later phases.
+// Phase 3 scope: a TCP listener wired into the RS core (rendezvous/internal/rs)
+// — register/connect-request/notify/approve/deny/candidate-exchange/heartbeat
+// handling against an in-memory Directory + SessionStore. See
+// docs/WIRE_PROTOCOL.md for the wire format.
 package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"peerlink/rendezvous/internal/rs"
 )
 
 func main() {
-	addr := flag.String("addr", ":7777", "TCP address for the RS control channel to listen on")
+	addr := flag.String("addr", ":9000", "TCP address for the RS control channel to listen on")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -38,17 +40,10 @@ func main() {
 		ln.Close()
 	}()
 
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				logger.Info("listener closed, shutting down")
-				return
-			}
-			logger.Error("accept failed", "err", err)
-			continue
-		}
-		logger.Info("connection accepted", "remote", conn.RemoteAddr().String())
-		conn.Close()
+	srv := rs.NewServer(logger, rs.NewMemoryDirectory(), rs.NewMemorySessionStore())
+	if err := srv.Serve(ln); err != nil {
+		logger.Error("serve failed", "err", err)
+		os.Exit(1)
 	}
+	logger.Info("listener closed, shutting down")
 }

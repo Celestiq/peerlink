@@ -23,6 +23,18 @@ const (
 	TypeDeny              Type = 0x05
 	TypeCandidateExchange Type = 0x06
 	TypeHeartbeat         Type = 0x07
+	TypeError             Type = 0x08
+)
+
+// ErrorCode is the 1-byte error_code enum carried in an ERROR payload.
+type ErrorCode byte
+
+const (
+	ErrCodeUnknownType      ErrorCode = 0x01
+	ErrCodeMalformedPayload ErrorCode = 0x02
+	ErrCodeNameTooLong      ErrorCode = 0x03
+	ErrCodeUnknownRequestID ErrorCode = 0x04
+	ErrCodeTargetNotFound   ErrorCode = 0x05
 )
 
 const (
@@ -36,6 +48,10 @@ const (
 
 	MinNameLen = 1
 	MaxNameLen = 32
+
+	// MaxErrorMessageLen is the max length of an ERROR message string —
+	// 1-byte length prefix, but (unlike names) 0 is a valid length.
+	MaxErrorMessageLen = 255
 )
 
 var (
@@ -46,6 +62,7 @@ var (
 	ErrNameLen           = errors.New("protocol: name length out of range 1..32")
 	ErrInvalidHeartbeat  = errors.New("protocol: heartbeat payload must be 0 or 4 bytes")
 	ErrTooManyCandidates = errors.New("protocol: candidate count exceeds byte 0..255 range or payload")
+	ErrMessageLen        = errors.New("protocol: error message exceeds 255 bytes")
 )
 
 // --- Framing ---
@@ -344,4 +361,60 @@ func DecodeHeartbeat(payload []byte) (Heartbeat, error) {
 	default:
 		return Heartbeat{}, ErrInvalidHeartbeat
 	}
+}
+
+// --- ERROR ---
+
+// putMsg appends a 1-byte-length-prefixed string to buf. Unlike putName,
+// a zero-length message is valid (an ERROR message may be empty).
+func putMsg(buf []byte, msg string) ([]byte, error) {
+	if len(msg) > MaxErrorMessageLen {
+		return nil, fmt.Errorf("%w: got %d", ErrMessageLen, len(msg))
+	}
+	buf = append(buf, byte(len(msg)))
+	buf = append(buf, msg...)
+	return buf, nil
+}
+
+// getMsg reads a 1-byte-length-prefixed string from the front of buf.
+// Unlike getName, any length 0..255 is accepted.
+func getMsg(buf []byte) (msg string, consumed int, err error) {
+	if len(buf) < 1 {
+		return "", 0, ErrTruncated
+	}
+	n := int(buf[0])
+	if len(buf) < 1+n {
+		return "", 0, ErrTruncated
+	}
+	return string(buf[1 : 1+n]), 1 + n, nil
+}
+
+type Error struct {
+	Code    ErrorCode
+	Message string
+}
+
+func (m Error) Encode() ([]byte, error) {
+	buf := make([]byte, 0, 1+1+len(m.Message))
+	buf = append(buf, byte(m.Code))
+	buf, err := putMsg(buf, m.Message)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func DecodeError(payload []byte) (Error, error) {
+	if len(payload) < 1 {
+		return Error{}, ErrTruncated
+	}
+	code := ErrorCode(payload[0])
+	msg, n, err := getMsg(payload[1:])
+	if err != nil {
+		return Error{}, err
+	}
+	if 1+n != len(payload) {
+		return Error{}, ErrTrailingBytes
+	}
+	return Error{Code: code, Message: msg}, nil
 }
