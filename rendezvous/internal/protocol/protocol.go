@@ -52,6 +52,12 @@ const (
 	// MaxErrorMessageLen is the max length of an ERROR message string —
 	// 1-byte length prefix, but (unlike names) 0 is a valid length.
 	MaxErrorMessageLen = 255
+
+	// MaxIceCredentialLen is the max length of CANDIDATE_EXCHANGE's
+	// ice_ufrag/ice_pwd fields — 1-byte length prefix, 0 is valid (same
+	// "empty allowed" style as MaxErrorMessageLen), bounded to 64 rather
+	// than 255 since real libjuice-generated values are 4/22 bytes.
+	MaxIceCredentialLen = 64
 )
 
 var (
@@ -63,6 +69,7 @@ var (
 	ErrInvalidHeartbeat  = errors.New("protocol: heartbeat payload must be 0 or 4 bytes")
 	ErrTooManyCandidates = errors.New("protocol: candidate count exceeds byte 0..255 range or payload")
 	ErrMessageLen        = errors.New("protocol: error message exceeds 255 bytes")
+	ErrIceCredentialLen  = errors.New("protocol: ice_ufrag/ice_pwd exceeds 64 bytes")
 )
 
 // --- Framing ---
@@ -285,7 +292,16 @@ func DecodeDeny(payload []byte) (Deny, error) {
 // --- CANDIDATE_EXCHANGE ---
 
 type CandidateExchange struct {
-	RequestID  uint16
+	RequestID uint16
+	// IceUfrag/IcePwd are the sender's ICE short-term credentials
+	// (libjuice's local.ice_ufrag/ice_pwd) — needed by the receiver to
+	// call juice_set_remote_description() and actually unfreeze candidate
+	// pairs for connectivity checking. Empty is valid (e.g. the RS's
+	// APPROVE-time snapshot relay before a sender has gathered anything
+	// yet), matching Error.Message's "0 is a valid length" style, not
+	// name fields' 1..32 style.
+	IceUfrag   string
+	IcePwd     string
 	Candidates []string
 }
 
@@ -293,9 +309,19 @@ func (m CandidateExchange) Encode() ([]byte, error) {
 	if len(m.Candidates) > 255 {
 		return nil, ErrTooManyCandidates
 	}
-	buf := make([]byte, 3)
+	if len(m.IceUfrag) > MaxIceCredentialLen || len(m.IcePwd) > MaxIceCredentialLen {
+		return nil, ErrIceCredentialLen
+	}
+	buf := make([]byte, 2, 2+1+len(m.IceUfrag)+1+len(m.IcePwd)+1)
 	binary.BigEndian.PutUint16(buf[0:2], m.RequestID)
-	buf[2] = byte(len(m.Candidates))
+	var err error
+	if buf, err = putMsg(buf, m.IceUfrag); err != nil {
+		return nil, err
+	}
+	if buf, err = putMsg(buf, m.IcePwd); err != nil {
+		return nil, err
+	}
+	buf = append(buf, byte(len(m.Candidates)))
 	for _, c := range m.Candidates {
 		if len(c) > 65535 {
 			return nil, fmt.Errorf("%w: candidate string %d bytes", ErrMessageTooLarge, len(c))
@@ -308,14 +334,53 @@ func (m CandidateExchange) Encode() ([]byte, error) {
 	return buf, nil
 }
 
+// getIceCred reads a 1-byte-length-prefixed ice_ufrag/ice_pwd string from
+// the front of buf. Like getName (not getMsg), the length is range-checked
+// (0..MaxIceCredentialLen) before checking whether the bytes are actually
+// present, so an oversized declared length is reported as
+// ErrIceCredentialLen even against a short/truncated buffer.
+func getIceCred(buf []byte) (val string, consumed int, err error) {
+	if len(buf) < 1 {
+		return "", 0, ErrTruncated
+	}
+	n := int(buf[0])
+	if n > MaxIceCredentialLen {
+		return "", 0, ErrIceCredentialLen
+	}
+	if len(buf) < 1+n {
+		return "", 0, ErrTruncated
+	}
+	return string(buf[1 : 1+n]), 1 + n, nil
+}
+
 func DecodeCandidateExchange(payload []byte) (CandidateExchange, error) {
-	if len(payload) < 3 {
+	if len(payload) < 2 {
 		return CandidateExchange{}, ErrTruncated
 	}
 	var m CandidateExchange
 	m.RequestID = binary.BigEndian.Uint16(payload[0:2])
-	count := int(payload[2])
-	rest := payload[3:]
+	rest := payload[2:]
+
+	ufrag, n, err := getIceCred(rest)
+	if err != nil {
+		return CandidateExchange{}, err
+	}
+	rest = rest[n:]
+
+	pwd, n, err := getIceCred(rest)
+	if err != nil {
+		return CandidateExchange{}, err
+	}
+	rest = rest[n:]
+
+	m.IceUfrag = ufrag
+	m.IcePwd = pwd
+
+	if len(rest) < 1 {
+		return CandidateExchange{}, ErrTruncated
+	}
+	count := int(rest[0])
+	rest = rest[1:]
 	m.Candidates = make([]string, 0, count)
 	for i := 0; i < count; i++ {
 		if len(rest) < 2 {

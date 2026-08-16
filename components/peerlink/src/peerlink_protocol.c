@@ -285,16 +285,74 @@ int peerlink_proto_decode_request_id(const uint8_t *payload,
 
 /* --- CANDIDATE_EXCHANGE --- */
 
-int peerlink_proto_encode_candidate_exchange(
-    uint8_t *buf, size_t buf_len, uint16_t request_id, uint8_t count,
-    const uint8_t *const *candidates, const uint16_t *candidate_lens)
+/* --- length-prefixed ice_ufrag/ice_pwd strings (1-byte prefix, 0..64) ---
+ * Like put_name/get_name (not put_msg/get_msg), the length is range-checked
+ * against PEERLINK_PROTO_MAX_ICE_CRED_LEN, but unlike names 0 is a valid
+ * length (an empty credential is legitimate, e.g. before a sender has
+ * gathered anything yet). */
+
+static int put_ice_cred(uint8_t *buf, size_t buf_len, size_t *offset,
+                         const char *cred, uint8_t cred_len)
 {
-    if (buf_len < 3) {
+    if (cred_len > PEERLINK_PROTO_MAX_ICE_CRED_LEN) {
+        return PEERLINK_PROTO_ERR_ICE_CRED_LEN;
+    }
+    if (*offset + 1u + cred_len > buf_len) {
+        return PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL;
+    }
+    buf[*offset] = cred_len;
+    if (cred_len > 0) {
+        memcpy(buf + *offset + 1, cred, cred_len);
+    }
+    *offset += 1u + cred_len;
+    return PEERLINK_PROTO_OK;
+}
+
+static int get_ice_cred(const uint8_t *buf, size_t buf_len, size_t *offset,
+                         char *out_cred, uint8_t *out_len)
+{
+    if (*offset + 1u > buf_len) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    uint8_t n = buf[*offset];
+    if (n > PEERLINK_PROTO_MAX_ICE_CRED_LEN) {
+        return PEERLINK_PROTO_ERR_ICE_CRED_LEN;
+    }
+    if (*offset + 1u + n > buf_len) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    if (n > 0) {
+        memcpy(out_cred, buf + *offset + 1, n);
+    }
+    *out_len = n;
+    *offset += 1u + n;
+    return PEERLINK_PROTO_OK;
+}
+
+int peerlink_proto_encode_candidate_exchange(
+    uint8_t *buf, size_t buf_len, uint16_t request_id,
+    const char *ice_ufrag, uint8_t ice_ufrag_len,
+    const char *ice_pwd, uint8_t ice_pwd_len,
+    uint8_t count, const uint8_t *const *candidates, const uint16_t *candidate_lens)
+{
+    if (buf_len < 2) {
         return PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL;
     }
     put_u16_be(buf, request_id);
-    buf[2] = count;
-    size_t offset = 3;
+    size_t offset = 2;
+    int err = put_ice_cred(buf, buf_len, &offset, ice_ufrag, ice_ufrag_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    err = put_ice_cred(buf, buf_len, &offset, ice_pwd, ice_pwd_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    if (offset + 1u > buf_len) {
+        return PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL;
+    }
+    buf[offset] = count;
+    offset += 1;
     for (uint8_t i = 0; i < count; i++) {
         uint16_t clen = candidate_lens[i];
         if (offset + 2u + clen > buf_len) {
@@ -314,12 +372,24 @@ int peerlink_proto_decode_candidate_exchange(
     const uint8_t *payload, size_t payload_len,
     peerlink_msg_candidate_exchange_t *out)
 {
-    if (payload_len < 3) {
+    if (payload_len < 2) {
         return PEERLINK_PROTO_ERR_TRUNCATED;
     }
     out->request_id = get_u16_be(payload);
-    uint8_t count = payload[2];
-    size_t offset = 3;
+    size_t offset = 2;
+    int err = get_ice_cred(payload, payload_len, &offset, out->ice_ufrag, &out->ice_ufrag_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    err = get_ice_cred(payload, payload_len, &offset, out->ice_pwd, &out->ice_pwd_len);
+    if (err != PEERLINK_PROTO_OK) {
+        return err;
+    }
+    if (offset + 1u > payload_len) {
+        return PEERLINK_PROTO_ERR_TRUNCATED;
+    }
+    uint8_t count = payload[offset];
+    offset += 1;
     for (uint8_t i = 0; i < count; i++) {
         if (offset + 2u > payload_len) {
             return PEERLINK_PROTO_ERR_TRUNCATED;

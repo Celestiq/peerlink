@@ -20,15 +20,16 @@ static const char *TAG = "peerlink_rs";
  * limits rather than assumed from typical SDP string lengths (a candidate
  * can legitimately use the full JUICE_MAX_CANDIDATE_SDP_STRING_LEN-1
  * bytes libjuice allows, not just the ~100 realistic bytes seen in
- * practice): request_id (2B) + count (1B) + PEERLINK_ICE_MAX_CANDIDATES x
- * (2B length prefix + up to JUICE_MAX_CANDIDATE_SDP_STRING_LEN-1 bytes of
- * candidate data) + the 3B frame header (2B length + 1B type). This is
- * also the largest message either buffer below ever needs to hold --
- * REGISTER/CONNECT_REQUEST/APPROVE/HEARTBEAT all top out far smaller
- * (REGISTER's 32 + 1 + 32 = 65 bytes). No per-message dynamic
- * allocation. */
+ * practice): request_id (2B) + ice_ufrag (1B prefix + up to
+ * PEERLINK_PROTO_MAX_ICE_CRED_LEN bytes) + ice_pwd (same) + count (1B) +
+ * PEERLINK_ICE_MAX_CANDIDATES x (2B length prefix + up to
+ * JUICE_MAX_CANDIDATE_SDP_STRING_LEN-1 bytes of candidate data) + the 3B
+ * frame header (2B length + 1B type). This is also the largest message
+ * either buffer below ever needs to hold -- REGISTER/CONNECT_REQUEST/
+ * APPROVE/HEARTBEAT all top out far smaller (REGISTER's 32 + 1 + 32 = 65
+ * bytes). No per-message dynamic allocation. */
 #define PEERLINK_RS_CANDIDATE_EXCHANGE_FRAME_MAX                                                 \
-    (2 + 1 +                                                                                     \
+    (2 + 2 * (1 + PEERLINK_PROTO_MAX_ICE_CRED_LEN) + 1 +                                         \
      PEERLINK_ICE_MAX_CANDIDATES * (2 + (JUICE_MAX_CANDIDATE_SDP_STRING_LEN - 1)) +               \
      PEERLINK_PROTO_FRAME_HEADER_LEN + 1)
 
@@ -211,8 +212,9 @@ static bool handle_frame(peerlink_msg_type_t type, const uint8_t *payload, size_
             ESP_LOGE(TAG, "failed to decode CANDIDATE_EXCHANGE: %d", err);
             return false;
         }
-        ESP_LOGI(TAG, "CANDIDATE_EXCHANGE: request_id=%u count=%u",
-                 (unsigned int)ce.request_id, (unsigned int)ce.count);
+        ESP_LOGI(TAG, "CANDIDATE_EXCHANGE: request_id=%u count=%u ufrag_len=%u pwd_len=%u",
+                 (unsigned int)ce.request_id, (unsigned int)ce.count,
+                 (unsigned int)ce.ice_ufrag_len, (unsigned int)ce.ice_pwd_len);
 
         peerlink_ice_session_t *session =
             peerlink_ice_get_or_create(PEERLINK_ICE_V01_PLACEHOLDER_KEY);
@@ -422,7 +424,9 @@ esp_err_t peerlink_rsclient_send_connect_request(const char *target_name)
     return send_frame(PEERLINK_MSG_CONNECT_REQUEST, payload, (size_t)payload_len);
 }
 
-esp_err_t peerlink_rsclient_send_candidate_exchange(const uint8_t *const *candidates,
+esp_err_t peerlink_rsclient_send_candidate_exchange(const char *ice_ufrag, uint8_t ice_ufrag_len,
+                                                      const char *ice_pwd, uint8_t ice_pwd_len,
+                                                      const uint8_t *const *candidates,
                                                       const uint16_t *candidate_lens,
                                                       uint8_t count)
 {
@@ -431,8 +435,9 @@ esp_err_t peerlink_rsclient_send_candidate_exchange(const uint8_t *const *candid
     }
 
     uint8_t payload[SEND_BUF_LEN];
-    int payload_len = peerlink_proto_encode_candidate_exchange(payload, sizeof(payload), 0, count,
-                                                                  candidates, candidate_lens);
+    int payload_len = peerlink_proto_encode_candidate_exchange(
+        payload, sizeof(payload), 0, ice_ufrag, ice_ufrag_len, ice_pwd, ice_pwd_len, count,
+        candidates, candidate_lens);
     if (payload_len < 0) {
         ESP_LOGE(TAG, "encode_candidate_exchange failed: %d", payload_len);
         return ESP_FAIL;

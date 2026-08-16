@@ -19,6 +19,8 @@ type Session struct {
 	mu         sync.Mutex
 	candidates []string
 	peer       *[protocol.DeviceIDLen]byte
+	iceUfrag   string
+	icePwd     string
 }
 
 // NewSession wraps a live connection as a Session with no candidates yet.
@@ -40,6 +42,25 @@ func (s *Session) Candidates() []string {
 	out := make([]string, len(s.candidates))
 	copy(out, s.candidates)
 	return out
+}
+
+// SetIceCredentials records this session's most recently sent ICE
+// short-term credentials (ice_ufrag/ice_pwd) — mirrors SetPeer/Peer's
+// replace semantics (not AddCandidates/Candidates' accumulate semantics),
+// since a device's real credentials don't change mid-connection.
+func (s *Session) SetIceCredentials(ufrag, pwd string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.iceUfrag = ufrag
+	s.icePwd = pwd
+}
+
+// IceCredentials returns the ICE credentials last recorded via
+// SetIceCredentials, or ("", "") if it has never been called.
+func (s *Session) IceCredentials() (ufrag, pwd string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.iceUfrag, s.icePwd
 }
 
 // SetPeer records which device_id this session is paired with, once a

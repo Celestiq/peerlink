@@ -53,6 +53,47 @@ func TestSession_AddCandidatesAccumulates(t *testing.T) {
 	}
 }
 
+func TestSession_IceCredentials_RoundTrip(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+
+	sess := NewSession(testDeviceID(1), "alice", conn)
+	sess.SetIceCredentials("ufrag1", "pwd1")
+
+	gotUfrag, gotPwd := sess.IceCredentials()
+	if gotUfrag != "ufrag1" || gotPwd != "pwd1" {
+		t.Errorf("IceCredentials() = (%q, %q), want (%q, %q)", gotUfrag, gotPwd, "ufrag1", "pwd1")
+	}
+}
+
+func TestSession_IceCredentials_SecondCallReplaces(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+
+	sess := NewSession(testDeviceID(1), "alice", conn)
+	sess.SetIceCredentials("ufrag1", "pwd1")
+	sess.SetIceCredentials("ufrag2", "pwd2")
+
+	gotUfrag, gotPwd := sess.IceCredentials()
+	if gotUfrag != "ufrag2" || gotPwd != "pwd2" {
+		t.Errorf("IceCredentials() = (%q, %q), want (%q, %q) (should replace, not accumulate)", gotUfrag, gotPwd, "ufrag2", "pwd2")
+	}
+}
+
+func TestSession_IceCredentials_EmptyBeforeAnyCall(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+
+	sess := NewSession(testDeviceID(1), "alice", conn)
+	gotUfrag, gotPwd := sess.IceCredentials()
+	if gotUfrag != "" || gotPwd != "" {
+		t.Errorf("IceCredentials() before any SetIceCredentials = (%q, %q), want (\"\", \"\")", gotUfrag, gotPwd)
+	}
+}
+
 func TestMemorySessionStore_ReplaceReflectedInLookup(t *testing.T) {
 	store := NewMemorySessionStore()
 	id := testDeviceID(1)

@@ -222,42 +222,150 @@ func TestDecodeApprove_TrailingBytes(t *testing.T) {
 // --- CANDIDATE_EXCHANGE ---
 
 func TestCandidateExchange_RoundTrip(t *testing.T) {
-	cases := [][]string{
+	candidateCases := [][]string{
 		nil,
 		{"candidate:1 1 UDP 2130706431 192.0.2.1 4000 typ host"},
 		{"candidate:1 ...", "candidate:2 ...", "candidate:3 ..."},
 	}
-	for _, candidates := range cases {
-		m := CandidateExchange{RequestID: 5, Candidates: candidates}
-		payload, err := m.Encode()
-		if err != nil {
-			t.Fatalf("Encode: %v", err)
-		}
-		got, err := DecodeCandidateExchange(payload)
-		if err != nil {
-			t.Fatalf("Decode: %v", err)
-		}
-		if got.RequestID != m.RequestID || len(got.Candidates) != len(m.Candidates) {
-			t.Fatalf("got %+v, want %+v", got, m)
-		}
-		for i := range m.Candidates {
-			if got.Candidates[i] != m.Candidates[i] {
-				t.Errorf("candidate %d: got %q, want %q", i, got.Candidates[i], m.Candidates[i])
+	credCases := []struct {
+		name       string
+		ufrag, pwd string
+	}{
+		{"empty", "", ""},
+		{"short ascii", "abcd", "12345678901234567890"},
+		{"exactly max", strings.Repeat("u", MaxIceCredentialLen), strings.Repeat("p", MaxIceCredentialLen)},
+	}
+	for _, candidates := range candidateCases {
+		for _, cc := range credCases {
+			m := CandidateExchange{RequestID: 5, IceUfrag: cc.ufrag, IcePwd: cc.pwd, Candidates: candidates}
+			payload, err := m.Encode()
+			if err != nil {
+				t.Fatalf("candidates=%v creds=%s: Encode: %v", candidates, cc.name, err)
+			}
+			got, err := DecodeCandidateExchange(payload)
+			if err != nil {
+				t.Fatalf("candidates=%v creds=%s: Decode: %v", candidates, cc.name, err)
+			}
+			if got.RequestID != m.RequestID || len(got.Candidates) != len(m.Candidates) {
+				t.Fatalf("candidates=%v creds=%s: got %+v, want %+v", candidates, cc.name, got, m)
+			}
+			if got.IceUfrag != m.IceUfrag {
+				t.Errorf("creds=%s: IceUfrag got %q, want %q", cc.name, got.IceUfrag, m.IceUfrag)
+			}
+			if got.IcePwd != m.IcePwd {
+				t.Errorf("creds=%s: IcePwd got %q, want %q", cc.name, got.IcePwd, m.IcePwd)
+			}
+			for i := range m.Candidates {
+				if got.Candidates[i] != m.Candidates[i] {
+					t.Errorf("candidate %d: got %q, want %q", i, got.Candidates[i], m.Candidates[i])
+				}
 			}
 		}
 	}
 }
 
+func TestCandidateExchange_IceCredentialsEmptyValid(t *testing.T) {
+	// Unlike a name field, zero-length ice_ufrag/ice_pwd is valid.
+	m := CandidateExchange{RequestID: 1, IceUfrag: "", IcePwd: ""}
+	payload, err := m.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, err := DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got.IceUfrag != "" || got.IcePwd != "" {
+		t.Errorf("got IceUfrag=%q IcePwd=%q, want both empty", got.IceUfrag, got.IcePwd)
+	}
+}
+
+func TestCandidateExchange_IceUfragTooLong(t *testing.T) {
+	m := CandidateExchange{RequestID: 1, IceUfrag: strings.Repeat("u", MaxIceCredentialLen+1)}
+	if _, err := m.Encode(); !errors.Is(err, ErrIceCredentialLen) {
+		t.Fatalf("err = %v, want ErrIceCredentialLen", err)
+	}
+}
+
+func TestCandidateExchange_IcePwdTooLong(t *testing.T) {
+	m := CandidateExchange{RequestID: 1, IcePwd: strings.Repeat("p", MaxIceCredentialLen+1)}
+	if _, err := m.Encode(); !errors.Is(err, ErrIceCredentialLen) {
+		t.Fatalf("err = %v, want ErrIceCredentialLen", err)
+	}
+}
+
+func TestDecodeCandidateExchange_IceUfragLenExceedsMax(t *testing.T) {
+	// request_id (2B) + ice_ufrag length-prefix byte = 65 (> MaxIceCredentialLen).
+	payload := []byte{0x00, 0x01, 65}
+	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrIceCredentialLen) {
+		t.Fatalf("err = %v, want ErrIceCredentialLen", err)
+	}
+}
+
+func TestDecodeCandidateExchange_IcePwdLenExceedsMax(t *testing.T) {
+	// request_id (2B) + ice_ufrag="" (1B len=0) + ice_pwd length-prefix byte = 65.
+	payload := []byte{0x00, 0x01, 0x00, 65}
+	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrIceCredentialLen) {
+		t.Fatalf("err = %v, want ErrIceCredentialLen", err)
+	}
+}
+
+func TestDecodeCandidateExchange_IceUfragTruncated(t *testing.T) {
+	// request_id (2B) + ice_ufrag declares length 5 but only 2 bytes follow.
+	payload := []byte{0x00, 0x01, 0x05, 'a', 'b'}
+	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("err = %v, want ErrTruncated", err)
+	}
+}
+
+func TestDecodeCandidateExchange_IcePwdTruncated(t *testing.T) {
+	// request_id (2B) + a valid, fully-present ice_ufrag="ab" (2B), then
+	// ice_pwd declares length 5 but only 1 byte follows.
+	payload := []byte{0x00, 0x01, 0x02, 'a', 'b', 0x05, 'x'}
+	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrTruncated) {
+		t.Fatalf("err = %v, want ErrTruncated", err)
+	}
+}
+
+func TestDecodeCandidateExchange_FieldOrdering(t *testing.T) {
+	// Hand-built payload proving the decode order is request_id -> ice_ufrag
+	// -> ice_pwd -> count -> candidates: distinct-length ufrag/pwd strings
+	// mean any other read order would misassign or misparse the fields.
+	payload := []byte{
+		0x00, 0x05, // request_id = 5
+		0x02, 'a', 'b', // ice_ufrag = "ab"
+		0x03, 'c', 'd', 'e', // ice_pwd = "cde"
+		0x00, // count = 0
+	}
+	got, err := DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got.RequestID != 5 {
+		t.Errorf("RequestID = %d, want 5", got.RequestID)
+	}
+	if got.IceUfrag != "ab" {
+		t.Errorf("IceUfrag = %q, want %q", got.IceUfrag, "ab")
+	}
+	if got.IcePwd != "cde" {
+		t.Errorf("IcePwd = %q, want %q", got.IcePwd, "cde")
+	}
+	if len(got.Candidates) != 0 {
+		t.Errorf("Candidates = %v, want none", got.Candidates)
+	}
+}
+
 func TestDecodeCandidateExchange_CountExceedsPayload(t *testing.T) {
-	// request_id (2B) + count=3, but zero candidates actually present.
-	payload := []byte{0x00, 0x01, 0x03}
+	// request_id (2B) + empty ice_ufrag/ice_pwd (1B each) + count=3, but zero
+	// candidates actually present.
+	payload := []byte{0x00, 0x01, 0x00, 0x00, 0x03}
 	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrTruncated) {
 		t.Fatalf("err = %v, want ErrTruncated", err)
 	}
 }
 
 func TestDecodeCandidateExchange_TrailingBytes(t *testing.T) {
-	m := CandidateExchange{RequestID: 1, Candidates: []string{"a"}}
+	m := CandidateExchange{RequestID: 1, IceUfrag: "ufrag1", IcePwd: "pwd1", Candidates: []string{"a"}}
 	payload, _ := m.Encode()
 	payload = append(payload, 0xFF)
 	if _, err := DecodeCandidateExchange(payload); !errors.Is(err, ErrTrailingBytes) {

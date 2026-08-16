@@ -333,8 +333,11 @@ func (c *connHandler) resolveRequest(id uint16, approve bool) bool {
 }
 
 func relayCandidates(requestID uint16, from, to *Session) {
+	ufrag, pwd := from.IceCredentials()
 	payload, err := protocol.CandidateExchange{
 		RequestID:  requestID,
+		IceUfrag:   ufrag,
+		IcePwd:     pwd,
 		Candidates: from.Candidates(),
 	}.Encode()
 	if err != nil {
@@ -359,6 +362,7 @@ func (c *connHandler) handleCandidateExchange(payload []byte) bool {
 		return true // registered connections always have a session; defensive no-op
 	}
 	sess.AddCandidates(msg.Candidates)
+	sess.SetIceCredentials(msg.IceUfrag, msg.IcePwd)
 
 	// resolveRequest's relay only captures a snapshot at APPROVE time —
 	// typically empty, since the target auto-approves before either side
@@ -366,11 +370,16 @@ func (c *connHandler) handleCandidateExchange(payload []byte) bool {
 	// straight to the paired peer too (if the pairing is known and that
 	// peer is still connected), so candidates gathered after approval
 	// actually reach the other side instead of only ever being stored
-	// server-side.
+	// server-side. ice_ufrag/ice_pwd ride along the same way, since the
+	// receiver needs them to unfreeze candidate pairs
+	// (juice_set_remote_description()) regardless of which relay path
+	// delivers them.
 	if peerID, ok := sess.Peer(); ok {
 		if peerSess, ok := c.srv.sessions.Get(peerID); ok {
 			relayPayload, err := protocol.CandidateExchange{
 				RequestID:  msg.RequestID,
+				IceUfrag:   msg.IceUfrag,
+				IcePwd:     msg.IcePwd,
 				Candidates: msg.Candidates,
 			}.Encode()
 			if err == nil {

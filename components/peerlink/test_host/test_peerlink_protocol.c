@@ -349,28 +349,142 @@ static void test_candidate_exchange_round_trip(void)
         lens[i] = (uint16_t)strlen((const char *)cands[i]);
     }
 
-    for (uint8_t count = 0; count <= 3; count++) {
-        uint8_t buf[256];
-        int n = peerlink_proto_encode_candidate_exchange(buf, sizeof(buf), 5,
-                                                           count, cands, lens);
-        CHECK(n > 0);
+    /* credential-value cases: both empty, short ascii, exactly max (64) */
+    char max_ufrag[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    char max_pwd[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    memset(max_ufrag, 'u', sizeof(max_ufrag));
+    memset(max_pwd, 'p', sizeof(max_pwd));
 
-        peerlink_msg_candidate_exchange_t out;
-        CHECK(peerlink_proto_decode_candidate_exchange(buf, (size_t)n, &out) ==
-              PEERLINK_PROTO_OK);
-        CHECK(out.request_id == 5);
-        CHECK(out.count == count);
-        for (uint8_t i = 0; i < count; i++) {
-            CHECK(out.candidates[i].len == lens[i]);
-            CHECK(memcmp(out.candidates[i].data, cands[i], lens[i]) == 0);
+    struct {
+        const char *name;
+        const char *ufrag;
+        uint8_t ufrag_len;
+        const char *pwd;
+        uint8_t pwd_len;
+    } cred_cases[3] = {
+        {"empty", "", 0, "", 0},
+        {"short ascii", "abcd", 4, "1234567890", 10},
+        {"exactly max", max_ufrag, PEERLINK_PROTO_MAX_ICE_CRED_LEN, max_pwd,
+         PEERLINK_PROTO_MAX_ICE_CRED_LEN},
+    };
+
+    for (uint8_t count = 0; count <= 3; count++) {
+        for (size_t ci = 0; ci < 3; ci++) {
+            uint8_t buf[512];
+            int n = peerlink_proto_encode_candidate_exchange(
+                buf, sizeof(buf), 5, cred_cases[ci].ufrag,
+                cred_cases[ci].ufrag_len, cred_cases[ci].pwd,
+                cred_cases[ci].pwd_len, count, cands, lens);
+            CHECK(n > 0);
+
+            peerlink_msg_candidate_exchange_t out;
+            CHECK(peerlink_proto_decode_candidate_exchange(buf, (size_t)n, &out) ==
+                  PEERLINK_PROTO_OK);
+            CHECK(out.request_id == 5);
+            CHECK(out.count == count);
+            CHECK(out.ice_ufrag_len == cred_cases[ci].ufrag_len);
+            CHECK(memcmp(out.ice_ufrag, cred_cases[ci].ufrag, cred_cases[ci].ufrag_len) == 0);
+            CHECK(out.ice_pwd_len == cred_cases[ci].pwd_len);
+            CHECK(memcmp(out.ice_pwd, cred_cases[ci].pwd, cred_cases[ci].pwd_len) == 0);
+            for (uint8_t i = 0; i < count; i++) {
+                CHECK(out.candidates[i].len == lens[i]);
+                CHECK(memcmp(out.candidates[i].data, cands[i], lens[i]) == 0);
+            }
         }
     }
 }
 
+static void test_candidate_exchange_ice_ufrag_too_long(void)
+{
+    char ufrag[PEERLINK_PROTO_MAX_ICE_CRED_LEN + 1];
+    memset(ufrag, 'u', sizeof(ufrag));
+    uint8_t buf[512];
+    int n = peerlink_proto_encode_candidate_exchange(
+        buf, sizeof(buf), 1, ufrag, PEERLINK_PROTO_MAX_ICE_CRED_LEN + 1, "",
+        0, 0, NULL, NULL);
+    CHECK(n == PEERLINK_PROTO_ERR_ICE_CRED_LEN);
+}
+
+static void test_candidate_exchange_ice_pwd_too_long(void)
+{
+    char pwd[PEERLINK_PROTO_MAX_ICE_CRED_LEN + 1];
+    memset(pwd, 'p', sizeof(pwd));
+    uint8_t buf[512];
+    int n = peerlink_proto_encode_candidate_exchange(
+        buf, sizeof(buf), 1, "", 0, pwd, PEERLINK_PROTO_MAX_ICE_CRED_LEN + 1,
+        0, NULL, NULL);
+    CHECK(n == PEERLINK_PROTO_ERR_ICE_CRED_LEN);
+}
+
+static void test_decode_candidate_exchange_ice_ufrag_len_exceeds_max(void)
+{
+    /* request_id (2B) + ice_ufrag length-prefix byte = 200 (> 64) */
+    uint8_t payload[3] = {0x00, 0x01, 200};
+    peerlink_msg_candidate_exchange_t out;
+    CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
+                                                     &out) ==
+          PEERLINK_PROTO_ERR_ICE_CRED_LEN);
+}
+
+static void test_decode_candidate_exchange_ice_pwd_len_exceeds_max(void)
+{
+    /* request_id (2B) + ice_ufrag="" (1B len=0) + ice_pwd length-prefix
+     * byte = 200 (> 64) */
+    uint8_t payload[4] = {0x00, 0x01, 0x00, 200};
+    peerlink_msg_candidate_exchange_t out;
+    CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
+                                                     &out) ==
+          PEERLINK_PROTO_ERR_ICE_CRED_LEN);
+}
+
+static void test_decode_candidate_exchange_ice_ufrag_truncated(void)
+{
+    /* request_id (2B) + ice_ufrag declares length 5, only 2 bytes follow */
+    uint8_t payload[5] = {0x00, 0x01, 0x05, 'a', 'b'};
+    peerlink_msg_candidate_exchange_t out;
+    CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
+                                                     &out) ==
+          PEERLINK_PROTO_ERR_TRUNCATED);
+}
+
+static void test_decode_candidate_exchange_ice_pwd_truncated(void)
+{
+    /* request_id (2B) + valid ice_ufrag="ab" (2B), then ice_pwd declares
+     * length 5 but only 1 byte follows */
+    uint8_t payload[7] = {0x00, 0x01, 0x02, 'a', 'b', 0x05, 'x'};
+    peerlink_msg_candidate_exchange_t out;
+    CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
+                                                     &out) ==
+          PEERLINK_PROTO_ERR_TRUNCATED);
+}
+
+static void test_decode_candidate_exchange_field_ordering(void)
+{
+    /* Hand-built payload proving decode order is request_id -> ice_ufrag ->
+     * ice_pwd -> count -> candidates: distinct-length ufrag/pwd strings
+     * mean any other read order would misassign or misparse the fields. */
+    uint8_t payload[10] = {
+        0x00, 0x05,           /* request_id = 5 */
+        0x02, 'a', 'b',       /* ice_ufrag = "ab" */
+        0x03, 'c', 'd', 'e',  /* ice_pwd = "cde" */
+        0x00,                 /* count = 0 */
+    };
+    peerlink_msg_candidate_exchange_t out;
+    CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
+                                                     &out) == PEERLINK_PROTO_OK);
+    CHECK(out.request_id == 5);
+    CHECK(out.ice_ufrag_len == 2);
+    CHECK(memcmp(out.ice_ufrag, "ab", 2) == 0);
+    CHECK(out.ice_pwd_len == 3);
+    CHECK(memcmp(out.ice_pwd, "cde", 3) == 0);
+    CHECK(out.count == 0);
+}
+
 static void test_decode_candidate_exchange_count_exceeds_payload(void)
 {
-    /* request_id (2B) + count=3, but zero candidates actually present */
-    uint8_t payload[3] = {0x00, 0x01, 0x03};
+    /* request_id (2B) + empty ice_ufrag/ice_pwd (1B each) + count=3, but
+     * zero candidates actually present */
+    uint8_t payload[5] = {0x00, 0x01, 0x00, 0x00, 0x03};
     peerlink_msg_candidate_exchange_t out;
     CHECK(peerlink_proto_decode_candidate_exchange(payload, sizeof(payload),
                                                      &out) ==
@@ -382,8 +496,9 @@ static void test_decode_candidate_exchange_trailing_bytes(void)
     const uint8_t *cands[1] = {(const uint8_t *)"a"};
     uint16_t lens[1] = {1};
     uint8_t buf[32];
-    int n = peerlink_proto_encode_candidate_exchange(buf, sizeof(buf), 1, 1,
-                                                       cands, lens);
+    int n = peerlink_proto_encode_candidate_exchange(buf, sizeof(buf), 1, "",
+                                                       0, "", 0, 1, cands,
+                                                       lens);
     buf[n] = 0xFF;
     peerlink_msg_candidate_exchange_t out;
     CHECK(peerlink_proto_decode_candidate_exchange(buf, (size_t)n + 1, &out) ==
@@ -568,6 +683,13 @@ int main(void)
     test_decode_request_id_trailing_bytes();
 
     test_candidate_exchange_round_trip();
+    test_candidate_exchange_ice_ufrag_too_long();
+    test_candidate_exchange_ice_pwd_too_long();
+    test_decode_candidate_exchange_ice_ufrag_len_exceeds_max();
+    test_decode_candidate_exchange_ice_pwd_len_exceeds_max();
+    test_decode_candidate_exchange_ice_ufrag_truncated();
+    test_decode_candidate_exchange_ice_pwd_truncated();
+    test_decode_candidate_exchange_field_ordering();
     test_decode_candidate_exchange_count_exceeds_payload();
     test_decode_candidate_exchange_trailing_bytes();
 

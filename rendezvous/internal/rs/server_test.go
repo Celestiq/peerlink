@@ -361,6 +361,125 @@ func TestE2E_CandidateExchangeUnmatchedRequestIDAccepted(t *testing.T) {
 	}
 }
 
+// --- ICE ufrag/pwd credential relay ---
+
+func TestE2E_IceCredentialsRelayed(t *testing.T) {
+	addr := startServer(t)
+	idA, idB := testDeviceID(1), testDeviceID(2)
+	connA := register(t, addr, idA, "alice")
+	connB := register(t, addr, idB, "bob")
+
+	// A sends its ICE credentials before CONNECT_REQUEST is even issued --
+	// mirrors TestE2E_HappyPath's early-candidates setup, but for
+	// ice_ufrag/ice_pwd instead of candidates.
+	writeFrame(t, connA, protocol.TypeCandidateExchange, mustEncode(t, protocol.CandidateExchange{
+		RequestID: 0, IceUfrag: "a-ufrag-1", IcePwd: "a-pwd-1",
+	}))
+
+	writeFrame(t, connA, protocol.TypeConnectRequest, mustEncode(t, protocol.ConnectRequest{TargetName: "bob"}))
+	typ, payload := readFrame(t, connB)
+	if typ != protocol.TypeNotify {
+		t.Fatalf("got frame type 0x%02x, want TypeNotify", byte(typ))
+	}
+	notify, err := protocol.DecodeNotify(payload)
+	if err != nil {
+		t.Fatalf("DecodeNotify: %v", err)
+	}
+	reqID := notify.RequestID
+
+	writeFrame(t, connB, protocol.TypeApprove, protocol.Approve{RequestID: reqID}.Encode())
+
+	// B receives A's APPROVE-time snapshot, carrying A's stored credentials
+	// (not empty strings).
+	typ, payload = readFrame(t, connB)
+	if typ != protocol.TypeCandidateExchange {
+		t.Fatalf("B got frame type 0x%02x, want TypeCandidateExchange", byte(typ))
+	}
+	ceB, err := protocol.DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("DecodeCandidateExchange: %v", err)
+	}
+	if ceB.IceUfrag != "a-ufrag-1" || ceB.IcePwd != "a-pwd-1" {
+		t.Errorf("B's relayed creds = (%q, %q), want (%q, %q)", ceB.IceUfrag, ceB.IcePwd, "a-ufrag-1", "a-pwd-1")
+	}
+
+	// A receives B's APPROVE-time snapshot; B never called SetIceCredentials,
+	// so its relayed credentials are empty.
+	typ, payload = readFrame(t, connA)
+	if typ != protocol.TypeCandidateExchange {
+		t.Fatalf("A got frame type 0x%02x, want TypeCandidateExchange", byte(typ))
+	}
+	ceA, err := protocol.DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("DecodeCandidateExchange: %v", err)
+	}
+	if ceA.IceUfrag != "" || ceA.IcePwd != "" {
+		t.Errorf("A's relayed creds = (%q, %q), want empty (B never sent any)", ceA.IceUfrag, ceA.IcePwd)
+	}
+
+	// After approval, A sends a further CANDIDATE_EXCHANGE with a *different*
+	// ice_ufrag/ice_pwd -- the live relay path (handleCandidateExchange),
+	// not just the APPROVE-time snapshot, must thread these through too.
+	writeFrame(t, connA, protocol.TypeCandidateExchange, mustEncode(t, protocol.CandidateExchange{
+		RequestID: reqID, IceUfrag: "a-ufrag-2", IcePwd: "a-pwd-2",
+	}))
+	typ, payload = readFrame(t, connB)
+	if typ != protocol.TypeCandidateExchange {
+		t.Fatalf("B got frame type 0x%02x, want TypeCandidateExchange (live relay)", byte(typ))
+	}
+	ceB2, err := protocol.DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("DecodeCandidateExchange: %v", err)
+	}
+	if ceB2.IceUfrag != "a-ufrag-2" || ceB2.IcePwd != "a-pwd-2" {
+		t.Errorf("B's live-relayed creds = (%q, %q), want (%q, %q)", ceB2.IceUfrag, ceB2.IcePwd, "a-ufrag-2", "a-pwd-2")
+	}
+}
+
+func TestE2E_IceCredentialsOpaqueContent(t *testing.T) {
+	addr := startServer(t)
+	idA, idB := testDeviceID(1), testDeviceID(2)
+	connA := register(t, addr, idA, "alice")
+	connB := register(t, addr, idB, "bob")
+
+	// Arbitrary opaque bytes, not necessarily SDP-legal-looking -- the RS
+	// must relay them unmodified and uninterpreted, same as candidates.
+	opaqueUfrag := string([]byte{0x00, 0x01, 0x02, 0xFF, 0xFE, 'a', 'B', '\n', '\r'})
+	opaquePwd := string([]byte{0x7F, 0x80, 0x81, 0x00, 'z'})
+
+	writeFrame(t, connA, protocol.TypeConnectRequest, mustEncode(t, protocol.ConnectRequest{TargetName: "bob"}))
+	typ, payload := readFrame(t, connB)
+	if typ != protocol.TypeNotify {
+		t.Fatalf("got frame type 0x%02x, want TypeNotify", byte(typ))
+	}
+	notify, err := protocol.DecodeNotify(payload)
+	if err != nil {
+		t.Fatalf("DecodeNotify: %v", err)
+	}
+	reqID := notify.RequestID
+
+	writeFrame(t, connA, protocol.TypeCandidateExchange, mustEncode(t, protocol.CandidateExchange{
+		RequestID: reqID, IceUfrag: opaqueUfrag, IcePwd: opaquePwd,
+	}))
+	// Barrier so the CANDIDATE_EXCHANGE above is applied before APPROVE
+	// triggers the snapshot relay -- same trick as TestE2E_HappyPath.
+	confirmRegistered(t, connA, "alice")
+
+	writeFrame(t, connB, protocol.TypeApprove, protocol.Approve{RequestID: reqID}.Encode())
+
+	typ, payload = readFrame(t, connB)
+	if typ != protocol.TypeCandidateExchange {
+		t.Fatalf("B got frame type 0x%02x, want TypeCandidateExchange", byte(typ))
+	}
+	ce, err := protocol.DecodeCandidateExchange(payload)
+	if err != nil {
+		t.Fatalf("DecodeCandidateExchange: %v", err)
+	}
+	if ce.IceUfrag != opaqueUfrag || ce.IcePwd != opaquePwd {
+		t.Errorf("relayed opaque creds = (%q, %q), want (%q, %q) unmodified", ce.IceUfrag, ce.IcePwd, opaqueUfrag, opaquePwd)
+	}
+}
+
 // --- DENY path ---
 
 func TestDeny_NoRelayConnectionsStayOpen(t *testing.T) {
@@ -536,6 +655,20 @@ func TestProtocolViolation_DenyBeforeRegister(t *testing.T) {
 	conn := dial(t, addr)
 
 	writeFrame(t, conn, protocol.TypeDeny, protocol.Deny{RequestID: 1}.Encode())
+	expectError(t, conn, protocol.ErrCodeMalformedPayload)
+	expectClosed(t, conn)
+}
+
+func TestProtocolViolation_CandidateExchangeIceUfragTooLong(t *testing.T) {
+	addr := startServer(t)
+	conn := register(t, addr, testDeviceID(1), "alice")
+
+	// request_id (2B) + ice_ufrag length-prefix byte = 200, out of the
+	// 0..64 valid range -- mirrors TestProtocolViolation_RegisterNameTooLong's
+	// hand-built-payload style. Maps to the existing MALFORMED_PAYLOAD wire
+	// error code; there is no dedicated wire-level error_code for this.
+	payload := []byte{0x00, 0x01, 200}
+	writeFrame(t, conn, protocol.TypeCandidateExchange, payload)
 	expectError(t, conn, protocol.ErrCodeMalformedPayload)
 	expectClosed(t, conn)
 }

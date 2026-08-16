@@ -185,12 +185,73 @@ static void try_send_candidates_once(peerlink_ice_session_t *session)
         candidates[i] = (const uint8_t *)session->local_candidates[i];
         lens[i] = (uint16_t)strlen(session->local_candidates[i]);
     }
+    /* Fixed for the agent's lifetime once set at creation (see the field
+     * comments in peerlink_ice.h) -- safe to read without the mutex, but
+     * reading them here while still holding it costs nothing and keeps
+     * this whole snapshot consistent under one critical section. */
+    char ufrag[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t ufrag_len = session->local_ice_ufrag_len;
+    memcpy(ufrag, session->local_ice_ufrag, ufrag_len);
+    char pwd[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t pwd_len = session->local_ice_pwd_len;
+    memcpy(pwd, session->local_ice_pwd, pwd_len);
     xSemaphoreGive(session->mutex);
 
     ESP_LOGI(TAG, "sending CANDIDATE_EXCHANGE with %u local candidate(s)", (unsigned)count);
-    esp_err_t err = peerlink_rsclient_send_candidate_exchange(candidates, lens, count);
+    esp_err_t err = peerlink_rsclient_send_candidate_exchange(ufrag, ufrag_len, pwd, pwd_len,
+                                                                candidates, lens, count);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "peerlink_rsclient_send_candidate_exchange failed: %s", esp_err_to_name(err));
+    }
+}
+
+/* Captures this session's own ICE short-term credentials right after
+ * juice_create() succeeds, before juice_gather_candidates() is called --
+ * at that point agent->local.candidates_count is guaranteed 0, so
+ * juice_get_local_description()'s output is just the ufrag/pwd + a
+ * trailing ice-options line (well under 256 bytes), not the full
+ * candidate-laden SDP JUICE_MAX_SDP_STRING_LEN (4096) budgets for. Uses
+ * only the public juice.h API (no agent.h internals) -- see
+ * third_party/libjuice/src/ice.c's ice_generate_sdp() for the exact,
+ * always-"a=ice-ufrag:%s\r\na=ice-pwd:%s\r\n..."-first line format this
+ * parses. */
+static void extract_local_ice_credentials(juice_agent_t *agent, peerlink_ice_session_t *session)
+{
+    char sdp[256];
+    if (juice_get_local_description(agent, sdp, sizeof(sdp)) != JUICE_ERR_SUCCESS) {
+        ESP_LOGE(TAG, "juice_get_local_description failed, cannot capture local ICE credentials");
+        return;
+    }
+
+    static const char ufrag_prefix[] = "a=ice-ufrag:";
+    static const char pwd_prefix[] = "a=ice-pwd:";
+
+    const char *p = strstr(sdp, ufrag_prefix);
+    if (p != NULL) {
+        p += sizeof(ufrag_prefix) - 1;
+        const char *end = strpbrk(p, "\r\n");
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len > PEERLINK_PROTO_MAX_ICE_CRED_LEN) {
+            len = PEERLINK_PROTO_MAX_ICE_CRED_LEN;
+        }
+        memcpy(session->local_ice_ufrag, p, len);
+        session->local_ice_ufrag_len = (uint8_t)len;
+    }
+
+    p = strstr(sdp, pwd_prefix);
+    if (p != NULL) {
+        p += sizeof(pwd_prefix) - 1;
+        const char *end = strpbrk(p, "\r\n");
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len > PEERLINK_PROTO_MAX_ICE_CRED_LEN) {
+            len = PEERLINK_PROTO_MAX_ICE_CRED_LEN;
+        }
+        memcpy(session->local_ice_pwd, p, len);
+        session->local_ice_pwd_len = (uint8_t)len;
+    }
+
+    if (session->local_ice_ufrag_len == 0 || session->local_ice_pwd_len == 0) {
+        ESP_LOGE(TAG, "failed to parse local ICE ufrag/pwd from local description: %s", sdp);
     }
 }
 
@@ -372,6 +433,11 @@ peerlink_ice_session_t *peerlink_ice_get_or_create(const char *key)
         return NULL;
     }
 
+    /* Must run before juice_gather_candidates() below -- see
+     * extract_local_ice_credentials()'s own comment for why that ordering
+     * keeps its stack buffer small. */
+    extract_local_ice_credentials(session->agent, session);
+
     int ret = juice_gather_candidates(session->agent);
     if (ret != JUICE_ERR_SUCCESS) {
         ESP_LOGE(TAG, "juice_gather_candidates failed: %d", ret);
@@ -442,6 +508,50 @@ esp_err_t peerlink_ice_add_remote_candidates(peerlink_ice_session_t *session,
         return ESP_ERR_INVALID_STATE;
     }
 
+    if (ce->count == 0) {
+        /* The RS relays an empty CANDIDATE_EXCHANGE snapshot at APPROVE
+         * time (server.go's resolveRequest), before either side has
+         * necessarily gathered anything yet -- that's "nothing yet", not
+         * "the remote side has no candidates". Only a non-empty batch is
+         * authoritative that remote gathering is done: each device still
+         * only ever sends once (try_send_candidates_once), so a real
+         * batch, whenever it arrives, is genuinely everything that peer
+         * has. Marking gathering done here would be premature and, per
+         * libjuice, terminal -- a later real batch would then be
+         * rejected (JUICE_ERR_* from juice_add_remote_candidate: "Remote
+         * candidate added after remote gathering done"), exactly the
+         * live-round-trip failure the sim harness caught. */
+        return ESP_OK;
+    }
+
+    if (ce->ice_ufrag_len > 0 && ce->ice_pwd_len > 0) {
+        /* Supplies the peer's ICE short-term credentials so libjuice will
+         * actually unfreeze and connectivity-check the candidate pairs
+         * added below, instead of leaving them frozen forever (the
+         * previously-documented, now-resolved ufrag/pwd gap -- see
+         * docs/WIRE_PROTOCOL.md). Setting this *before* the
+         * juice_add_remote_candidate() loop means each call below
+         * unfreezes its own new pair immediately
+         * (agent.c:agent_add_candidate_pair is gated on
+         * agent->remote.ice_ufrag being non-empty) rather than needing a
+         * later trigger. */
+        char sdp[160];
+        int n = snprintf(sdp, sizeof(sdp), "a=ice-ufrag:%.*s\r\na=ice-pwd:%.*s\r\n",
+                          (int)ce->ice_ufrag_len, ce->ice_ufrag,
+                          (int)ce->ice_pwd_len, ce->ice_pwd);
+        if (n > 0 && (size_t)n < sizeof(sdp)) {
+            int ret = juice_set_remote_description(session->agent, sdp);
+            if (ret != JUICE_ERR_SUCCESS) {
+                ESP_LOGW(TAG, "juice_set_remote_description failed: %d", ret);
+            }
+        } else {
+            ESP_LOGW(TAG, "remote ICE credentials too long to build SDP (n=%d), skipping", n);
+        }
+    } else {
+        ESP_LOGW(TAG, "CANDIDATE_EXCHANGE batch (%u candidates) has no ICE credentials -- "
+                 "connectivity checks will not unfreeze", (unsigned)ce->count);
+    }
+
     for (uint8_t i = 0; i < ce->count; i++) {
         const peerlink_candidate_view_t *view = &ce->candidates[i];
         if (view->len >= JUICE_MAX_CANDIDATE_SDP_STRING_LEN) {
@@ -459,22 +569,6 @@ esp_err_t peerlink_ice_add_remote_candidates(peerlink_ice_session_t *session,
         if (ret != JUICE_ERR_SUCCESS) {
             ESP_LOGW(TAG, "juice_add_remote_candidate failed for candidate %u: %d", (unsigned)i, ret);
         }
-    }
-
-    if (ce->count == 0) {
-        /* The RS relays an empty CANDIDATE_EXCHANGE snapshot at APPROVE
-         * time (server.go's resolveRequest), before either side has
-         * necessarily gathered anything yet -- that's "nothing yet", not
-         * "the remote side has no candidates". Only a non-empty batch is
-         * authoritative that remote gathering is done: each device still
-         * only ever sends once (try_send_candidates_once), so a real
-         * batch, whenever it arrives, is genuinely everything that peer
-         * has. Marking gathering done here would be premature and, per
-         * libjuice, terminal -- a later real batch would then be
-         * rejected (JUICE_ERR_* from juice_add_remote_candidate: "Remote
-         * candidate added after remote gathering done"), exactly the
-         * live-round-trip failure the sim harness caught. */
-        return ESP_OK;
     }
 
     /* No trickle-ICE in the wire protocol -- the one non-empty

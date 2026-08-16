@@ -80,6 +80,17 @@ typedef struct {
     char local_candidates[PEERLINK_ICE_MAX_CANDIDATES][JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
     uint8_t local_candidate_count;
     bool gathering_done;
+
+    /* This session's own ICE short-term credentials, captured once from
+     * juice_get_local_description() right after juice_create() succeeds
+     * (see peerlink_ice_get_or_create()) -- fixed for the agent's whole
+     * lifetime, so unlike the fields above these are written once,
+     * single-threaded, before the session is registered/visible to any
+     * other task, and read-only after. No mutex needed for these two. */
+    char local_ice_ufrag[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t local_ice_ufrag_len;
+    char local_ice_pwd[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t local_ice_pwd_len;
     /* Set once the gathering-done callback or the 5s timeout task has
      * triggered the one-time outgoing CANDIDATE_EXCHANGE send, whichever
      * comes first -- prevents sending it twice. */
@@ -128,11 +139,17 @@ void peerlink_ice_set_turn_credential_resolver(peerlink_turn_credential_resolver
 peerlink_ice_session_t *peerlink_ice_get_or_create(const char *key);
 
 /*
- * Feeds every candidate in a decoded CANDIDATE_EXCHANGE into the local
- * libjuice agent (juice_add_remote_candidate()), then marks remote
- * gathering done (juice_set_remote_gathering_done()) -- the wire protocol
- * has no trickle-ICE, so one batch is everything the remote side has.
- * ESP_ERR_INVALID_STATE if session or session->agent is NULL.
+ * On a real, non-empty batch (ce->count > 0) carrying both ice_ufrag and
+ * ice_pwd, first calls juice_set_remote_description() with a minimal SDP
+ * built from them -- this supplies the peer's ICE short-term credentials,
+ * which is what lets libjuice actually unfreeze and connectivity-check
+ * the candidate pairs added below (agent.c's agent_add_candidate_pair is
+ * gated on agent->remote.ice_ufrag being non-empty). Then feeds every
+ * candidate into the local libjuice agent (juice_add_remote_candidate()),
+ * and marks remote gathering done (juice_set_remote_gathering_done()) --
+ * the wire protocol has no trickle-ICE, so one batch is everything the
+ * remote side has. ESP_ERR_INVALID_STATE if session or session->agent is
+ * NULL.
  */
 esp_err_t peerlink_ice_add_remote_candidates(peerlink_ice_session_t *session,
                                               const peerlink_msg_candidate_exchange_t *ce);

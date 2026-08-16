@@ -64,9 +64,15 @@ esp_err_t peerlink_rsclient_send_connect_request(const char *target_name);
  * once local gathering is done enough. Safe to call from any task, same
  * mutex-serialization guarantee as peerlink_rsclient_send_connect_request.
  *
+ * ice_ufrag/ice_pwd are this device's own ICE short-term credentials
+ * (each <= PEERLINK_PROTO_MAX_ICE_CRED_LEN bytes) -- the peer needs them
+ * to call juice_set_remote_description() and unfreeze candidate pairs.
+ *
  * ESP_ERR_INVALID_STATE if the RS connection isn't up.
  */
-esp_err_t peerlink_rsclient_send_candidate_exchange(const uint8_t *const *candidates,
+esp_err_t peerlink_rsclient_send_candidate_exchange(const char *ice_ufrag, uint8_t ice_ufrag_len,
+                                                      const char *ice_pwd, uint8_t ice_pwd_len,
+                                                      const uint8_t *const *candidates,
                                                       const uint16_t *candidate_lens,
                                                       uint8_t count);
 

@@ -36,22 +36,23 @@ a portable, non-ESP-IDF "Standard CMake Build" branch, added here via
 Proves the full control-plane flow end to end against a real Rendezvous
 Server: REGISTER → CONNECT_REQUEST → NOTIFY/APPROVE → CANDIDATE_EXCHANGE,
 with real ICE candidates (host/srflx/relay, gathered against real local
-coturn) reaching both peers correctly. Running this live round trip is
-exactly what caught and got two real, pre-existing bugs fixed — see
-`docs/WIRE_PROTOCOL.md`'s "decisions made while implementing" section and
-`docs/BUILD_LOGS.md`'s 2026-08-16 "Sim harness" entries.
+coturn) reaching both peers correctly, **and now reaches
+`JUICE_STATE_CONNECTED`/`COMPLETED` on both sides**, with a working
+bidirectional `peerlink_send()`/`peerlink_receive()` payload path. Running
+this live round trip is exactly what caught and got three real,
+pre-existing bugs fixed — two candidate-relay/gathering-done bugs on
+2026-08-16, and the ICE ufrag/pwd credential-exchange gap on 2026-08-16
+(later) — see `docs/WIRE_PROTOCOL.md`'s "decisions made while
+implementing" section and `docs/BUILD_LOGS.md`'s 2026-08-16 entries for
+both.
 
-Does **not** currently reach `JUICE_STATE_CONNECTED` — a known,
-root-caused, **unfixed** gap, not an environment artifact: `CANDIDATE_EXCHANGE`
-never carries either side's ICE ufrag/pwd, so libjuice never unfreezes any
-candidate pair to actually check it (`third_party/libjuice/src/agent.c`,
-`agent_unfreeze_candidate_pair`, gated on `agent->remote.ice_ufrag`). This
-is a protocol-level gap from Phase 1/5's design that would reproduce on
-real hardware too — see `docs/WIRE_PROTOCOL.md` for full detail. Run
-`peerlink_sim --verbose` to watch it: candidate pairs get added but no
-`STUN entry N: Sending request` ever follows for them, and the connection
-sits in `CONNECTING` until the 30s timeout fails it. Left as a follow-up
-task by deliberate decision, not an oversight.
+Run `peerlink_sim --verbose` to watch the full ICE handshake succeed:
+`Setting remote SDP description: a=ice-ufrag:...` appears once each
+side's real candidate batch arrives, followed by `STUN entry N: Sending
+request`/`Binding success response from peer` for the actual candidate
+pairs (not just entries `0`/`1`'s STUN/TURN server-gathering requests),
+then `ICE state -> connected`/`completed` on both sides instead of a 30s
+timeout to `FAILED`.
 
 Also does **not** prove NAT traversal, separately from the above. Two
 `peerlink_sim` instances on one machine share one IP, so this cannot
@@ -86,9 +87,11 @@ sim/build/peerlink_sim --name device-a --connect device-b --send "hello from a" 
 ```
 
 Watch both logs progress through `state -> REQUESTING` /
-`EXCHANGING_CANDIDATES` / `CONNECTING`, and (until the ufrag/pwd gap above
-is fixed) settle on `state -> FAILED` after the 30s connect timeout rather
-than `CONNECTED` — add `--verbose` to either instance to see libjuice's
-own ICE-level tracing. Each instance's identity is persisted under
+`EXCHANGING_CANDIDATES` / `CONNECTING` / `CONNECTED` — add `--verbose` to
+either instance to see libjuice's own ICE-level tracing. (This requires a
+real local STUN/TURN server for full end-to-end candidate gathering, e.g.
+`infra/coturn/run-local.sh`, and `--stun-host`/`--stun-port` pointed at
+it if not using the defaults — see `peerlink_sim --help`.) Each instance's
+identity is persisted under
 `./peerlink_sim_data/<name>/` by default (`--data-dir` to override) —
 delete that directory to force fresh identity generation on the next run.

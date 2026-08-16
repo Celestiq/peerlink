@@ -29,3 +29,4 @@ Both steps 1 and 3 are jobs of the same `peerlink-tester` subagent — see its d
 | [Phase 5 — ICE orchestration](plans/phase5-ice-orchestration.md) | done |
 | [Phase 6 — PeerLink public API](plans/phase6-public-api.md) | done |
 | [Sim harness — virtual two-device validation (steps 1-2)](plans/sim-harness-two-device-steps1-2.md) | in progress |
+| [ICE ufrag/pwd exchange](plans/ice-ufrag-pwd-exchange.md) | done |

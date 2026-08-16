@@ -25,6 +25,10 @@ extern "C" {
 #define PEERLINK_PROTO_MAX_CANDIDATES 255
 /* Unlike name fields, an ERROR message may be empty (length 0 is valid). */
 #define PEERLINK_PROTO_MAX_ERROR_MESSAGE_LEN 255
+/* CANDIDATE_EXCHANGE's ice_ufrag/ice_pwd fields -- 1-byte length prefix,
+ * 0 is valid (same "empty allowed" style as ERROR's message), bounded to
+ * 64 rather than 255 since real libjuice-generated values are 4/22 bytes. */
+#define PEERLINK_PROTO_MAX_ICE_CRED_LEN 64
 
 /* type + payload, the full range of the uint16 frame length field. */
 #define PEERLINK_PROTO_MAX_MESSAGE_SIZE 65535
@@ -42,6 +46,7 @@ typedef enum {
     PEERLINK_PROTO_ERR_INVALID_HEARTBEAT = -6, /* payload not 0 or 4 bytes */
     PEERLINK_PROTO_ERR_BUFFER_TOO_SMALL = -7,  /* output buffer too small */
     PEERLINK_PROTO_ERR_TOO_MANY_CANDIDATES = -8,
+    PEERLINK_PROTO_ERR_ICE_CRED_LEN = -9, /* ice_ufrag/ice_pwd length outside 0..64 */
 } peerlink_proto_err_t;
 
 typedef enum {
@@ -151,14 +156,27 @@ typedef struct {
 
 typedef struct {
     uint16_t request_id;
+    /* Sender's ICE short-term credentials (libjuice's local.ice_ufrag/
+     * ice_pwd) -- not NUL-terminated, use the _len fields. Needed by the
+     * receiver to call juice_set_remote_description() and unfreeze
+     * candidate pairs; may be empty (_len == 0), e.g. the RS's
+     * APPROVE-time snapshot relay before the sender has gathered
+     * anything yet. */
+    char ice_ufrag[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t ice_ufrag_len;
+    char ice_pwd[PEERLINK_PROTO_MAX_ICE_CRED_LEN];
+    uint8_t ice_pwd_len;
     uint8_t count;
     peerlink_candidate_view_t candidates[PEERLINK_PROTO_MAX_CANDIDATES];
 } peerlink_msg_candidate_exchange_t;
 
-/* candidates/candidate_lens are parallel arrays of length count. */
+/* candidates/candidate_lens are parallel arrays of length count.
+ * ice_ufrag_len/ice_pwd_len must each be <= PEERLINK_PROTO_MAX_ICE_CRED_LEN. */
 int peerlink_proto_encode_candidate_exchange(
-    uint8_t *buf, size_t buf_len, uint16_t request_id, uint8_t count,
-    const uint8_t *const *candidates, const uint16_t *candidate_lens);
+    uint8_t *buf, size_t buf_len, uint16_t request_id,
+    const char *ice_ufrag, uint8_t ice_ufrag_len,
+    const char *ice_pwd, uint8_t ice_pwd_len,
+    uint8_t count, const uint8_t *const *candidates, const uint16_t *candidate_lens);
 int peerlink_proto_decode_candidate_exchange(
     const uint8_t *payload, size_t payload_len,
     peerlink_msg_candidate_exchange_t *out);
