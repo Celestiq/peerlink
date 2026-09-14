@@ -13,5 +13,15 @@ rendezvous/rendezvous
 sim/build/
 peerlink_sim_data/
 
+# scripts/demo.sh scratch output (built binaries, per-run logs, NVS data)
+.demo_run/
+
 # macOS
 .DS_Store
+
+# Local development only (not published)
+.claude/
+CLAUDE.md
+docs/BUILD_LOGS.md
+docs/PEERLINK.md
+docs/WIRE_PROTOCOL.md
